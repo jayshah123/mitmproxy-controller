@@ -17,3 +17,7 @@ func revealInFileManager(path string) error {
 func openFile(path string) error {
 	return exec.Command("open", path).Start()
 }
+
+func revealFileInFileManager(path string) error {
+	return exec.Command("open", "-R", path).Start()
+}

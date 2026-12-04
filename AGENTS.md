@@ -25,6 +25,8 @@ Cross-platform system tray app for controlling mitmproxy and system proxy settin
 ├── simulator_windows.go # No-op simulator stubs on Windows
 ├── emulator.go         # Cross-platform Android emulator support (adb-based)
 ├── emulator_test.go    # Unit tests for subject_hash_old and DisplayName
+├── diagnostics.go      # Rotating diagnostics.log writer for warnings, errors, and action history
+├── diagnostics_test.go # Unit tests for diagnostics logger
 ├── open_darwin.go      # macOS URL/file opening (open command)
 ├── open_windows.go     # Windows URL/file opening (rundll32/explorer)
 ├── go.mod              # Go module definition
@@ -74,14 +76,22 @@ go mod tidy
 
 - `open_darwin.go` / `open_windows.go` - Platform utilities:
   - `openURL()` - Open URL in default browser
+  - `openFile()` - Open file in default viewer/editor
   - `revealInFileManager()` - Open folder in Finder/Explorer
+  - `revealFileInFileManager()` - Highlight a specific file in Finder (`open -R`) / Explorer (`explorer.exe /select,`)
+
+- `diagnostics.go` - Persistent diagnostics logging:
+  - Writes timestamped `[INFO]` / `[WARN]` / `[ERROR]` entries to `diagnostics.log` in `getControllerDataDirectory()` (`~/Library/Application Support/mitmproxy-controller/diagnostics.log` on macOS, `%APPDATA%\mitmproxy-controller\diagnostics.log` on Windows)
+  - Auto-rotates to `diagnostics.log.1` at 2 MiB; `logDiagOnce()` / `clearDiagOnce()` prevent 5-second poll loops from spamming repeated warnings
+  - Accessible directly from the tray via **Open Diagnostics Log** and **Reveal Diagnostics Log**
 
 - `emulator.go` - Cross-platform Android emulator support (runs on macOS and Windows; `adb` does the cross-platform work):
-  - `listBootedEmulators()` - Returns emulator serials/AVDs by parsing `adb devices -l` + `adb -s <serial> emu avd name`
-  - `installAndTrustCACertificateOnEmulator(serial)` - `adb root` → `remount` → push cert to `/system/etc/security/cacerts/<hash>.0` → `chmod 644`
+  - `discoverAdbTargets()` / `listBootedEmulators()` - Parses `adb devices -l` into online emulators, offline/booting emulators, and unsupported physical devices (so the menu surfaces clear limitation notices)
+  - `installAndTrustCACertificateOnEmulator(serial)` - `adb root` (verifying `id -u == 0`, catching Play Store production builds) → push cert to `/data/local/tmp/<hash>.0` → mount `tmpfs` over `/system/etc/security/cacerts` (preserving existing certs & SELinux context) → on Android 14+ (API 34+), bind-mount onto `/apex/com.android.conscrypt/cacerts` across init and all active mount namespaces via `nsenter` → also copy into `/data/misc/user/0/cacerts-added` for Chrome Root Store compatibility (no `-writable-system` or `adb remount` required)
+  - `getEmulatorState(serial)` - Single `adb shell` check returning `EmulatorState` (live cert-installed, proxy state/value, API level, `ro.build.type`, and `ro.debuggable` for rootability capability messaging)
   - `enableEmulatorProxy(serial)` / `disableEmulatorProxy(serial)` - `adb shell settings put global http_proxy 10.0.2.2:<port>` and `:0` to clear
-  - `isEmulatorProxyEnabled(serial)` - Polls `settings get global http_proxy` for live menu state
-  - `rebootEmulator(serial)` - `adb -s <serial> reboot`; also clears the in-session "cert installed" cache for that serial
+  - `isEmulatorProxyEnabled(serial)` / `isEmulatorCACertificateInstalled(serial)` - Live status helpers backed by `getEmulatorState`
+  - `rebootEmulator(serial)` - `adb -s <serial> reboot`
   - `subjectHashOld(certPEM)` - Pure-Go reimplementation of OpenSSL's `-subject_hash_old` (MD5 of DER subject, first 4 bytes LE, hex) — matches Android's cacerts filename convention. Tested in `emulator_test.go`.
   - `adbPath()` - Finds `adb` from PATH or `ANDROID_HOME`/`ANDROID_SDK_ROOT` or standard SDK install paths
   - Constant: `androidEmulatorHostAlias` = `10.0.2.2` (special emulator → host loopback alias)

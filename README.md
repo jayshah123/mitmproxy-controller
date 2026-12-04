@@ -15,7 +15,9 @@ A cross-platform **system tray** app for controlling [mitmproxy](https://mitmpro
 - **Enable/Disable System Proxy** - Configure system proxy to route traffic through mitmproxy (127.0.0.1:8899)
 - **Service Profiles** - Select per-service addon/option overlays from tray (with restart-on-switch)
 - **View Flows (Web UI)** - Open mitmweb interface in browser (port 8898) when mitmweb is running
-- **Reveal Logs Folder** - Open the logs directory containing flow captures (`.mitm` files)
+- **Reveal Flow Logs Folder** - Open the logs directory containing captured flow files (`.mitm`)
+- **Open Diagnostics Log** - Open `diagnostics.log` in your default log viewer/editor (creates it if missing)
+- **Reveal Diagnostics Log** - Highlight `diagnostics.log` in Finder / File Explorer alongside `diagnostics.log.1`, `profiles/`, `logs/`, and `state.json`
 - **Open mitmproxy Home Folder** - Open `~/.mitmproxy` (creates it if missing)
 - **Edit mitmproxy Config** - Open `~/.mitmproxy/config.yaml` (creates it if missing)
 - **Install CA Certificate** - One-click installation of mitmproxy CA cert for HTTPS interception
@@ -75,7 +77,7 @@ go build -o mitmproxy-controller
 go test ./...
 ```
 
-Unit tests cover pure-logic helpers (subject-hash derivation, display name formatting). Platform-specific shell-outs (`networksetup`, `security`, `certutil`, `simctl`, `adb`, `osascript`) are exercised manually.
+Unit tests cover pure-logic helpers: certificate `subject_hash_old` derivation, `adb devices` discovery parsing, emulator build capability/state parsing, CA install script generation, menu text formatting, and diagnostics log rotation/deduplication. Platform-specific shell-outs (`networksetup`, `security`, `certutil`, `simctl`, `adb`, `osascript`) are exercised manually.
 
 ## Run
 
@@ -119,6 +121,8 @@ mitmproxy-controller/
 ├── simulator_windows.go # Windows no-op simulator compatibility stubs
 ├── emulator.go          # Cross-platform Android emulator support (adb lookup, cert install, proxy toggle, reboot)
 ├── emulator_test.go     # Unit tests for subject_hash_old and display formatting
+├── diagnostics.go       # Thread-safe rotating diagnostics.log writer (warnings, errors, action history)
+├── diagnostics_test.go  # Unit tests for diagnostics logger rotation and deduplication
 ├── open_darwin.go       # macOS URL/file opening utilities
 ├── open_windows.go      # Windows URL/file opening utilities
 ├── go.mod               # Go module definition
@@ -131,6 +135,7 @@ mitmproxy-controller/
 - Prefers **mitmweb** (web UI) if available, falls back to **mitmdump** (headless)
 - Proxy listens on port **8899**, Web UI on port **8898**
 - Flows are saved to `.mitm` files in `~/Library/Application Support/mitmproxy-controller/logs` (macOS) or `%APPDATA%\mitmproxy-controller\logs` (Windows)
+- Diagnostics (warnings, errors, profile/simulator/emulator issues, and action outcomes) are written to `diagnostics.log` in `~/Library/Application Support/mitmproxy-controller/` (macOS) or `%APPDATA%\mitmproxy-controller\` (Windows), rotating to `diagnostics.log.1` at 2 MiB
 - Keeps last 10 log files, automatically cleans up older ones
 - Uses Go build tags for platform-specific code
 
@@ -179,36 +184,33 @@ When `adb` is available on `PATH` (or `ANDROID_HOME` / `ANDROID_SDK_ROOT` is set
 
 | Action | What it does |
 |--------|--------------|
-| **Install & Trust CA Certificate** | Pushes `~/.mitmproxy/mitmproxy-ca-cert.pem` to `/system/etc/security/cacerts/<hash>.0` with mode 0644 and the right SELinux context, so it appears under Settings → Trusted credentials → **SYSTEM** as a system-trusted root |
+| **Install & Trust CA Certificate** | Installs `~/.mitmproxy/mitmproxy-ca-cert.pem` into the emulator's system trust store via an in-memory `tmpfs` overlay over `/system/etc/security/cacerts` (and bind-mounted into `/apex/com.android.conscrypt/cacerts` across mount namespaces on Android 14+ / API 34+) with proper SELinux context, plus `/data/misc/user/0/cacerts-added` so both Android apps and Chrome (Chrome Root Store) trust it — no `-writable-system` or `adb remount` required |
 | **Enable Emulator Proxy** | Runs `adb shell settings put global http_proxy 10.0.2.2:8899` — the emulator's special host-loopback alias points at your machine's mitmproxy |
 | **Disable Emulator Proxy** | Clears the global proxy (`http_proxy :0`) |
-| **Reboot Emulator** | `adb reboot` — useful after a fresh cert install if running apps still pin to the old trust set |
+| **Reboot Emulator** | `adb reboot` — note that rebooting clears the in-memory `tmpfs` system CA overlay; re-run **Install & Trust CA Certificate** after reboot |
 
 The cert filename is derived in pure Go using OpenSSL's legacy `subject_hash_old` algorithm (MD5 of DER-encoded subject, first 4 bytes little-endian, hex-formatted), matching Android's lookup path exactly — no `openssl` binary required.
 
-#### Requirements for cert install
+#### Target compatibility & limitations
 
-The emulator AVD must:
+| Target | System CA Install | Proxy Toggle (`10.0.2.2:8899`) | Notes |
+|--------|:-----------------:|:------------------------------:|-------|
+| **Google APIs / AOSP emulator (`userdebug` / `eng`)** | ✅ Yes | ✅ Yes | No `-writable-system` needed. System CA is an in-memory `tmpfs` overlay (re-apply after reboot); restart already-open apps if needed. Apps with custom SSL pinning still reject proxied traffic. |
+| **Google Play Store emulator (`user` / production)** | ❌ No (`[No Root]`) | ✅ Yes | Google Play builds lock out `adb root`, so the **Install CA Cert** item is shown as unavailable/disabled in the submenu. Proxy toggle still works. |
+| **Physical Android devices** | ❌ No | ❌ No | Not supported (`10.0.2.2` is emulator-only and stock devices block `adb root`). When connected, the menu shows a disabled notice: `"Physical devices (N) — Unsupported (emulators only)"`. |
 
-1. Be a **non-Google-Play** image (`google_apis`, AOSP, etc.) so `adb root` is permitted. Play Store images are locked.
-2. Be started with `-writable-system` so `adb remount` can create a writable overlay on `/system`.
+#### Menu indicators & error states
 
-Recommended first-launch command for a clean rooted, writable AVD:
-
-```bash
-emulator -avd <YourAVD> -writable-system -no-snapshot-load -wipe-data
-```
-
-`-wipe-data` is only needed on first launch with `-writable-system` (subsequent launches with `-writable-system -no-snapshot-load` re-use the overlay cleanly). Without `-wipe-data` on first launch, zygote can get stuck in a restart loop because existing userdata expects the verified read-only system image.
-
-#### Status messages
-
-| State | Message |
-|-------|---------|
-| `adb` not found | "adb not found in PATH or Android SDK install locations" |
-| AVD started without `-writable-system` | "adb remount failed: … Emulator must be started with `-writable-system` and not be a Google Play image." |
-| Cert installed in this session | Submenu label becomes "CA Certificate ✓ Installed" until the app restarts |
-| Proxy enabled | "Enable Emulator Proxy" → "Proxy ✓ Enabled" and the disable action becomes available |
+| State | Menu / Status Display |
+|-------|-----------------------|
+| `adb` not found | `"adb not found — install Android platform-tools"` |
+| Emulator still booting / offline | `"Starting/offline emulators (N) — wait for boot"` |
+| Physical Android device connected | `"Physical devices (N) — Unsupported (emulators only)"` |
+| Google Play / `user` AVD | Submenu labeled `"<AVD> (<serial>) [No Root]"` with `"API <N> · Play Store / user · Proxy only (no root)"` and disabled CA install item |
+| mitmproxy CA cert not generated yet | `"Install CA Cert — Start mitmproxy first"` (disabled until `~/.mitmproxy/mitmproxy-ca-cert.pem` exists) |
+| Cert installed on emulator | `"CA Certificate ✓ Installed (re-apply after reboot)"` (checked live on the emulator) |
+| Proxy enabled | `"Proxy ✓ Enabled (10.0.2.2:8899)"` (or shows active custom proxy if different) |
+| Last action failed | Persists a disabled `"⚠ <error>"` item inside that emulator's submenu (full error in tooltip) until the next successful action or disconnect |
 
 ### Menu States
 
@@ -218,6 +220,25 @@ emulator -avd <YourAVD> -writable-system -no-snapshot-load -wipe-data
 | "Trust CA Certificate" | Installed, not trusted | Click to apply trust (macOS) |
 | "CA Certificate ✓ Trusted" | Fully trusted | Disabled (complete) |
 | "Remove CA Certificate" | Installed or trusted | Click to remove |
+
+## Diagnostics Log
+
+`mitmproxy-controller` writes a persistent diagnostic log to its main application data folder so warnings, errors, and action outcomes aren't lost after transient tray status messages disappear:
+
+- **macOS**: `~/Library/Application Support/mitmproxy-controller/diagnostics.log`
+- **Windows**: `%APPDATA%\mitmproxy-controller\diagnostics.log`
+
+### Viewing the log from the tray
+
+- **Open Diagnostics Log** — opens `diagnostics.log` directly in your default viewer/editor (Console.app or text editor on macOS, Notepad/default `.log` handler on Windows).
+- **Reveal Diagnostics Log** — highlights `diagnostics.log` in Finder / File Explorer so you can inspect it alongside rotated backups (`diagnostics.log.1`), `logs/`, `profiles/`, and `state.json`.
+
+### Format, rotation, and what gets logged
+
+- **Line format**: `RFC3339 [LEVEL] [component] message` (levels: `INFO`, `WARN`, `ERROR`; components: `app`, `mitm`, `proxy`, `profiles`, `cert`, `simulator`, `emulator`).
+- **Auto-rotation**: Rotates to `diagnostics.log.1` when the file reaches **2 MiB**.
+- **Deduplication**: Repeated warnings observed during the 5-second background poll (such as a non-rootable Play Store AVD, connected physical devices, missing `adb`, or profile load warnings) are logged once per state change instead of spamming the log.
+- **Recorded events**: App startup/exit, mitmproxy start/stop, system proxy toggle, profile load/active warnings and switches, host CA cert install/trust/remove, iOS simulator listing/install outcomes, Android emulator capability warnings, physical device notices, and emulator CA/proxy/reboot outcomes.
 
 ## Notes
 

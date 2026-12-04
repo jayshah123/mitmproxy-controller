@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/getlantern/systray"
@@ -17,9 +19,11 @@ var (
 	mProfiles     *systray.MenuItem
 	mEditProfile  *systray.MenuItem
 	mOpenScripts  *systray.MenuItem
-	mViewFlows    *systray.MenuItem
-	mRevealLogs   *systray.MenuItem
-	mOpenMitmHome *systray.MenuItem
+	mViewFlows     *systray.MenuItem
+	mRevealLogs    *systray.MenuItem
+	mOpenDiagLog   *systray.MenuItem
+	mRevealDiagLog *systray.MenuItem
+	mOpenMitmHome  *systray.MenuItem
 	mEditConfig   *systray.MenuItem
 	mInstallCert  *systray.MenuItem
 	mRemoveCert   *systray.MenuItem
@@ -40,6 +44,8 @@ var (
 
 type emulatorMenu struct {
 	root         *systray.MenuItem
+	info         *systray.MenuItem
+	lastError    *systray.MenuItem
 	installCert  *systray.MenuItem
 	enableProxy  *systray.MenuItem
 	disableProxy *systray.MenuItem
@@ -48,13 +54,16 @@ type emulatorMenu struct {
 
 type emulatorAction struct {
 	Serial string
-	Kind   string // "install_cert", "enable_proxy", "disable_proxy"
+	Kind   string // "install_cert", "enable_proxy", "disable_proxy", "reboot"
 }
 
 var (
-	emulatorItems      = map[string]*emulatorMenu{}
-	emulatorActionC    = make(chan emulatorAction, 32)
-	mNoEmulators       *systray.MenuItem
+	emulatorItems     = map[string]*emulatorMenu{}
+	emulatorLastError = map[string]string{}
+	emulatorActionC   = make(chan emulatorAction, 32)
+	mNoEmulators      *systray.MenuItem
+	mOfflineEmulators *systray.MenuItem
+	mPhysicalDevices  *systray.MenuItem
 )
 
 var (
@@ -76,8 +85,11 @@ func onReady() {
 	systray.SetTitle("⚡")
 	systray.SetTooltip("mitmproxy Controller")
 
+	logDiagInfo("app", "mitmproxy-controller started (os=%s arch=%s data_dir=%s)", runtime.GOOS, runtime.GOARCH, getControllerDataDirectory())
+
 	if err := initProfiles(); err != nil {
 		fmt.Printf("Failed to initialize profiles: %v\n", err)
+		logDiagError("profiles", "failed to initialize profiles: %v", err)
 	}
 
 	mStatus = systray.AddMenuItem("Status: Checking...", "Current status")
@@ -103,7 +115,9 @@ func onReady() {
 	systray.AddSeparator()
 
 	mViewFlows = systray.AddMenuItem("View Flows (Web UI)", "Open mitmweb interface in browser")
-	mRevealLogs = systray.AddMenuItem("Reveal Logs Folder", "Open logs folder in file manager")
+	mRevealLogs = systray.AddMenuItem("Reveal Flow Logs Folder", "Open folder containing captured .mitm flow logs")
+	mOpenDiagLog = systray.AddMenuItem("Open Diagnostics Log", "Open diagnostics.log with app warnings, errors, and action history")
+	mRevealDiagLog = systray.AddMenuItem("Reveal Diagnostics Log", "Highlight diagnostics.log in Finder / File Explorer")
 	mOpenMitmHome = systray.AddMenuItem("Open mitmproxy Home Folder", "Open ~/.mitmproxy folder in file manager")
 	mEditConfig = systray.AddMenuItem("Edit mitmproxy Config", "Open ~/.mitmproxy/config.yaml in your default editor")
 
@@ -113,7 +127,7 @@ func onReady() {
 	mRemoveCert = systray.AddMenuItem("Remove CA Certificate", "Remove mitmproxy CA cert from system")
 	mSimulators = systray.AddMenuItem("Booted Simulators", "Install and trust mitmproxy CA cert on a booted simulator")
 	syncBootedSimulatorSubmenu()
-	mEmulators = systray.AddMenuItem("Booted Emulators", "Install CA cert and toggle proxy on a booted Android emulator")
+	mEmulators = systray.AddMenuItem("Booted Emulators", "Manage booted Android emulators (CA install requires Google APIs/userdebug AVD; proxy works on all emulators; physical devices unsupported)")
 	syncBootedEmulatorSubmenu()
 
 	systray.AddSeparator()
@@ -140,35 +154,47 @@ func onReady() {
 
 			case <-mStartMitm.ClickedCh:
 				disableAllActions()
-				mStatus.SetTitle(startMitmproxy())
+				msg := startMitmproxy()
+				logDiagActionMessage("mitm", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case <-mStopMitm.ClickedCh:
 				disableAllActions()
-				mStatus.SetTitle(stopMitmproxy())
+				msg := stopMitmproxy()
+				logDiagActionMessage("mitm", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case <-mEnableProxy.ClickedCh:
 				disableAllActions()
-				mStatus.SetTitle(enableProxy())
+				msg := enableProxy()
+				logDiagActionMessage("proxy", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case <-mDisableProxy.ClickedCh:
 				disableAllActions()
-				mStatus.SetTitle(disableProxy())
+				msg := disableProxy()
+				logDiagActionMessage("proxy", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case profileID := <-profileSelectionC:
-				mStatus.SetTitle(applyProfileSelection(profileID))
+				msg := applyProfileSelection(profileID)
+				logDiagActionMessage("profiles", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case <-mEditProfile.ClickedCh:
 				profilePath := selectedProfilePath()
 				if profilePath == "" {
+					logDiagWarn("profiles", "edit profile requested but no active profile file found")
 					mStatus.SetTitle("No active profile file found")
 					continue
 				}
 				if err := openFile(profilePath); err != nil {
+					logDiagError("profiles", "failed to open profile %q: %v", profilePath, err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to open profile: %v", err))
 					continue
 				}
@@ -177,10 +203,12 @@ func onReady() {
 			case <-mOpenScripts.ClickedCh:
 				scriptsDir, err := ensureSelectedProfileScriptsFolder()
 				if err != nil {
+					logDiagError("profiles", "failed to prepare scripts folder: %v", err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to prepare scripts folder: %v", err))
 					continue
 				}
 				if err := revealInFileManager(scriptsDir); err != nil {
+					logDiagError("profiles", "failed to open scripts folder %q: %v", scriptsDir, err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to open scripts folder: %v", err))
 					continue
 				}
@@ -188,19 +216,59 @@ func onReady() {
 
 			case <-mViewFlows.ClickedCh:
 				if isWebUIAvailable() {
-					openURL(getWebUIURL())
+					if err := openURL(getWebUIURL()); err != nil {
+						logDiagError("app", "failed to open Web UI URL: %v", err)
+					}
 				}
 
 			case <-mRevealLogs.ClickedCh:
-				revealInFileManager(getLogsDirectory())
+				if err := ensureLogsDir(); err != nil {
+					logDiagError("app", "failed to prepare flow logs folder: %v", err)
+					mStatus.SetTitle(fmt.Sprintf("Failed to prepare logs folder: %v", err))
+					continue
+				}
+				if err := revealInFileManager(getLogsDirectory()); err != nil {
+					logDiagError("app", "failed to reveal logs folder: %v", err)
+					mStatus.SetTitle(fmt.Sprintf("Failed to open logs folder: %v", err))
+				}
+
+			case <-mOpenDiagLog.ClickedCh:
+				diagPath, err := ensureDiagnosticsLogExists()
+				if err != nil {
+					logDiagError("app", "failed to prepare diagnostics log: %v", err)
+					mStatus.SetTitle(fmt.Sprintf("Failed to prepare diagnostics log: %v", err))
+					continue
+				}
+				if err := openFile(diagPath); err != nil {
+					logDiagError("app", "failed to open diagnostics log %q: %v", diagPath, err)
+					mStatus.SetTitle(fmt.Sprintf("Failed to open diagnostics log: %v", err))
+					continue
+				}
+				mStatus.SetTitle("Opened diagnostics.log")
+
+			case <-mRevealDiagLog.ClickedCh:
+				diagPath, err := ensureDiagnosticsLogExists()
+				if err != nil {
+					logDiagError("app", "failed to prepare diagnostics log: %v", err)
+					mStatus.SetTitle(fmt.Sprintf("Failed to prepare diagnostics log: %v", err))
+					continue
+				}
+				if err := revealFileInFileManager(diagPath); err != nil {
+					logDiagError("app", "failed to reveal diagnostics log %q: %v", diagPath, err)
+					mStatus.SetTitle(fmt.Sprintf("Failed to reveal diagnostics log: %v", err))
+					continue
+				}
+				mStatus.SetTitle("Revealed diagnostics.log")
 
 			case <-mOpenMitmHome.ClickedCh:
 				mitmHomeDir, err := ensureMitmHomeDirectoryExists()
 				if err != nil {
+					logDiagError("app", "failed to prepare mitmproxy home: %v", err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to prepare mitmproxy home: %v", err))
 					continue
 				}
 				if err := revealInFileManager(mitmHomeDir); err != nil {
+					logDiagError("app", "failed to open mitmproxy home %q: %v", mitmHomeDir, err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to open mitmproxy home: %v", err))
 					continue
 				}
@@ -209,52 +277,78 @@ func onReady() {
 			case <-mEditConfig.ClickedCh:
 				configPath, err := ensureMitmConfigExists()
 				if err != nil {
+					logDiagError("app", "failed to prepare config.yaml: %v", err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to prepare config: %v", err))
 					continue
 				}
 				if err := openFile(configPath); err != nil {
+					logDiagError("app", "failed to open config.yaml %q: %v", configPath, err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to open config: %v", err))
 					continue
 				}
 				mStatus.SetTitle("Opened config.yaml")
 
 			case <-mInstallCert.ClickedCh:
+				var msg string
 				if certInstalled && !certTrusted {
-					mStatus.SetTitle(trustCACertificate())
+					msg = trustCACertificate()
 				} else {
-					mStatus.SetTitle(installCACertificate())
+					msg = installCACertificate()
 				}
+				logDiagActionMessage("cert", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case <-mRemoveCert.ClickedCh:
-				mStatus.SetTitle(removeCACertificate())
+				msg := removeCACertificate()
+				logDiagActionMessage("cert", msg)
+				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case simulatorUDID := <-simulatorSelectionC:
 				disableAllActions()
-				setTransientStatus(installAndTrustCACertificateOnSimulator(simulatorUDID))
-				updateStatus()
-
-			case action := <-emulatorActionC:
-				disableAllActions()
-				var msg string
-				switch action.Kind {
-				case "install_cert":
-					msg = installAndTrustCACertificateOnEmulator(action.Serial)
-				case "enable_proxy":
-					msg = enableEmulatorProxy(action.Serial)
-				case "disable_proxy":
-					msg = disableEmulatorProxy(action.Serial)
-				case "reboot":
-					msg = rebootEmulator(action.Serial)
-				default:
-					msg = fmt.Sprintf("Unknown emulator action: %s", action.Kind)
+				msg := installAndTrustCACertificateOnSimulator(simulatorUDID)
+				if isActionFailureMessage(msg) {
+					logDiagError("simulator", "udid=%s: %s", simulatorUDID, msg)
+				} else {
+					logDiagInfo("simulator", "udid=%s: %s", simulatorUDID, msg)
 				}
 				setTransientStatus(msg)
 				updateStatus()
 
+			case action := <-emulatorActionC:
+				disableAllActions()
+				var (
+					msg string
+					err error
+				)
+				switch action.Kind {
+				case "install_cert":
+					msg, err = installAndTrustCACertificateOnEmulator(action.Serial)
+				case "enable_proxy":
+					msg, err = enableEmulatorProxy(action.Serial)
+				case "disable_proxy":
+					msg, err = disableEmulatorProxy(action.Serial)
+				case "reboot":
+					msg, err = rebootEmulator(action.Serial)
+				default:
+					err = fmt.Errorf("unknown emulator action: %s", action.Kind)
+				}
+				if err != nil {
+					errMsg := err.Error()
+					emulatorLastError[action.Serial] = errMsg
+					logDiagError("emulator", "action=%s serial=%s failed: %s", action.Kind, action.Serial, errMsg)
+					setTransientStatus("Error: " + errMsg)
+				} else {
+					delete(emulatorLastError, action.Serial)
+					logDiagInfo("emulator", "action=%s serial=%s: %s", action.Kind, action.Serial, msg)
+					setTransientStatus(msg)
+				}
+				updateStatus()
+
 			case <-mRefresh.ClickedCh:
 				if err := loadProfilesFromDisk(); err != nil {
+					logDiagError("profiles", "failed to refresh profiles: %v", err)
 					mStatus.SetTitle(fmt.Sprintf("Failed to refresh profiles: %v", err))
 				} else {
 					syncProfileSubmenu()
@@ -262,6 +356,7 @@ func onReady() {
 				updateStatus()
 
 			case <-mQuit.ClickedCh:
+				logDiagInfo("app", "mitmproxy-controller exiting")
 				systray.Quit()
 				return
 			}
@@ -307,6 +402,7 @@ func syncBootedSimulatorSubmenu() {
 
 	simulators, err := listBootedSimulators()
 	if err != nil {
+		logDiagOnce("simulator-list-error", "WARN", "simulator", "Unable to list booted iOS simulators: %v", err)
 		mSimulators.SetTitle("Booted Simulators: Unavailable")
 		mSimulators.Enable()
 		hideSimulatorItems()
@@ -320,6 +416,7 @@ func syncBootedSimulatorSubmenu() {
 		mNoSimulators.Disable()
 		return
 	}
+	clearDiagOnce("simulator-list-error")
 
 	mSimulators.SetTitle(fmt.Sprintf("Booted Simulators (%d)", len(simulators)))
 	mSimulators.Enable()
@@ -393,48 +490,43 @@ func syncBootedEmulatorSubmenu() {
 		return
 	}
 
-	emulators, err := listBootedEmulators()
+	discovery, err := discoverAdbTargets()
 	if err != nil {
+		logDiagOnce("emulator-adb-error", "WARN", "emulator", "Unable to query adb devices: %v", err)
 		mEmulators.SetTitle("Booted Emulators: Unavailable")
 		mEmulators.Enable()
 		hideEmulatorItems()
-		if mNoEmulators == nil {
-			mNoEmulators = mEmulators.AddSubMenuItem("Unable to list emulators", err.Error())
-		} else {
-			mNoEmulators.SetTitle("Unable to list emulators")
-			mNoEmulators.SetTooltip(err.Error())
-			mNoEmulators.Show()
-		}
-		mNoEmulators.Disable()
+		hideEmulatorNoticeItems()
+		setEmulatorStatusPlaceholder("Unable to query adb devices", err.Error())
 		return
 	}
+	clearDiagOnce("emulator-adb-error")
 
+	emulators := discovery.Emulators
 	mEmulators.SetTitle(fmt.Sprintf("Booted Emulators (%d)", len(emulators)))
 	mEmulators.Enable()
 
 	if len(emulators) == 0 {
 		hideEmulatorItems()
 		msg := "No booted Android emulators"
-		tip := "Start an Android emulator (with -writable-system for cert install) to enable these actions"
+		tip := "Start an Android emulator (Google APIs / userdebug image for CA install; Play Store images support proxy only)"
 		if adbPath() == "" {
-			msg = "adb not found"
-			tip = "Install Android platform-tools or set ANDROID_HOME"
-		}
-		if mNoEmulators == nil {
-			mNoEmulators = mEmulators.AddSubMenuItem(msg, tip)
+			logDiagOnce("emulator-adb-missing", "WARN", "emulator", "adb not found in PATH or standard Android SDK locations")
+			msg = "adb not found — install Android platform-tools"
+			tip = "Install Android SDK platform-tools or set ANDROID_HOME / ANDROID_SDK_ROOT"
 		} else {
-			mNoEmulators.SetTitle(msg)
-			mNoEmulators.SetTooltip(tip)
-			mNoEmulators.Show()
+			clearDiagOnce("emulator-adb-missing")
 		}
-		mNoEmulators.Disable()
-		return
+		setEmulatorStatusPlaceholder(msg, tip)
+	} else {
+		clearDiagOnce("emulator-adb-missing")
+		if mNoEmulators != nil {
+			mNoEmulators.Hide()
+		}
 	}
 
-	if mNoEmulators != nil {
-		mNoEmulators.Hide()
-	}
-
+	certAvailable := mitmproxyCertExists()
+	expectedProxy := emulatorProxyTarget()
 	visibleSerials := make(map[string]bool, len(emulators))
 	for _, emulator := range emulators {
 		e := emulator
@@ -445,6 +537,11 @@ func syncBootedEmulatorSubmenu() {
 			menu = &emulatorMenu{
 				root: mEmulators.AddSubMenuItem(e.DisplayName(), fmt.Sprintf("Actions for emulator %s", e.Serial)),
 			}
+			menu.info = menu.root.AddSubMenuItem("Checking emulator capabilities...", "Android build type and supported features")
+			menu.info.Disable()
+			menu.lastError = menu.root.AddSubMenuItem("", "Last emulator action error")
+			menu.lastError.Disable()
+			menu.lastError.Hide()
 			menu.installCert = menu.root.AddSubMenuItem("Install & Trust CA Certificate", "Install mitmproxy CA cert into the emulator's system trust store")
 			menu.enableProxy = menu.root.AddSubMenuItem("Enable Emulator Proxy", "Point this emulator's HTTP proxy at the host mitmproxy")
 			menu.disableProxy = menu.root.AddSubMenuItem("Disable Emulator Proxy", "Clear this emulator's HTTP proxy setting")
@@ -455,36 +552,154 @@ func syncBootedEmulatorSubmenu() {
 			wireEmulatorAction(e.Serial, "disable_proxy", menu.disableProxy)
 			wireEmulatorAction(e.Serial, "reboot", menu.reboot)
 		} else {
-			menu.root.SetTitle(e.DisplayName())
 			menu.root.Show()
 		}
 
-		if isEmulatorCACertificateKnownInstalled(e.Serial) {
-			menu.installCert.SetTitle("CA Certificate ✓ Installed")
+		state := getEmulatorState(e.Serial)
+		menu.root.SetTitle(state.RootTitle(e.DisplayName()))
+		menu.root.SetTooltip(state.CapabilitiesTooltip())
+
+		if state.BuildKnown && !state.CanRoot() {
+			logDiagOnce("emulator-noroot:"+e.Serial, "WARN", "emulator", "%s is a non-rootable %s build (API %s); CA cert install unavailable, proxy only", e.DisplayName(), state.BuildType, state.APILevel)
 		} else {
-			menu.installCert.SetTitle("Install & Trust CA Certificate")
+			clearDiagOnce("emulator-noroot:" + e.Serial)
 		}
 
-		proxyOn := isEmulatorProxyEnabled(e.Serial)
-		if proxyOn {
-			menu.enableProxy.SetTitle("Proxy ✓ Enabled")
+		menu.info.SetTitle(state.CapabilitiesSummary())
+		menu.info.SetTooltip(state.CapabilitiesTooltip())
+		menu.info.Disable()
+
+		if errMsg := emulatorLastError[e.Serial]; errMsg != "" {
+			menu.lastError.SetTitle("⚠ " + truncateMenuText(errMsg, 72))
+			menu.lastError.SetTooltip(errMsg)
+			menu.lastError.Disable()
+			menu.lastError.Show()
+		} else {
+			menu.lastError.Hide()
+		}
+
+		switch {
+		case state.CertInstalled:
+			menu.installCert.SetTitle("CA Certificate ✓ Installed (re-apply after reboot)")
+			menu.installCert.SetTooltip("Installed in-memory via tmpfs (+ Chrome user store). Click to re-apply; rebooting clears the system CA. Restart open apps if TLS errors persist.")
+			menu.installCert.Enable()
+		case !state.CanRoot():
+			menu.installCert.SetTitle("Install CA Cert — Unavailable (Play Store / user build)")
+			menu.installCert.SetTooltip("Google Play / user images block adb root and cannot trust system CAs. Use a Google APIs (userdebug) AVD instead; global HTTP proxy still works.")
+			menu.installCert.Disable()
+		case !certAvailable:
+			menu.installCert.SetTitle("Install CA Cert — Start mitmproxy first")
+			menu.installCert.SetTooltip("CA cert (~/.mitmproxy/mitmproxy-ca-cert.pem) not found yet. Start mitmproxy once to generate it.")
+			menu.installCert.Disable()
+		default:
+			menu.installCert.SetTitle("Install & Trust CA Certificate")
+			menu.installCert.SetTooltip("Installs mitmproxy CA via tmpfs (+ Conscrypt APEX on API 34+ and Chrome user store). No -writable-system needed; cleared on reboot.")
+			menu.installCert.Enable()
+		}
+
+		if state.ProxyEnabled && state.ProxyValue == expectedProxy {
+			menu.enableProxy.SetTitle(fmt.Sprintf("Proxy ✓ Enabled (%s)", expectedProxy))
+			menu.enableProxy.SetTooltip("Emulator global http_proxy is pointing at host mitmproxy")
 			menu.enableProxy.Disable()
 			menu.disableProxy.SetTitle("Disable Emulator Proxy")
+			menu.disableProxy.SetTooltip("Clears global http_proxy (:0)")
 			menu.disableProxy.Enable()
-		} else {
-			menu.enableProxy.SetTitle("Enable Emulator Proxy")
+		} else if state.ProxyEnabled {
+			menu.enableProxy.SetTitle(fmt.Sprintf("Set Proxy to %s (currently %s)", expectedProxy, truncateMenuText(state.ProxyValue, 24)))
+			menu.enableProxy.SetTooltip(fmt.Sprintf("Replace current http_proxy (%s) with host mitmproxy (%s)", state.ProxyValue, expectedProxy))
 			menu.enableProxy.Enable()
 			menu.disableProxy.SetTitle("Disable Emulator Proxy")
+			menu.disableProxy.SetTooltip(fmt.Sprintf("Clear current global http_proxy (%s)", state.ProxyValue))
+			menu.disableProxy.Enable()
+		} else {
+			menu.enableProxy.SetTitle(fmt.Sprintf("Enable Emulator Proxy (%s)", expectedProxy))
+			menu.enableProxy.SetTooltip("Routes emulator HTTP/HTTPS traffic to host mitmproxy via 10.0.2.2 (works on both userdebug and Play Store emulators)")
+			menu.enableProxy.Enable()
+			menu.disableProxy.SetTitle("Disable Emulator Proxy")
+			menu.disableProxy.SetTooltip("Global http_proxy is currently off")
 			menu.disableProxy.Disable()
 		}
-		menu.installCert.Enable()
+
+		if state.CertInstalled {
+			menu.reboot.SetTitle("Reboot Emulator (clears system CA)")
+			menu.reboot.SetTooltip("Soft-reboot via adb reboot. Note: rebooting clears the in-memory tmpfs system CA; re-run Install & Trust CA Certificate afterward.")
+		} else {
+			menu.reboot.SetTitle("Reboot Emulator")
+			menu.reboot.SetTooltip("Soft-reboot this emulator via adb reboot")
+		}
 		menu.reboot.Enable()
 	}
 
 	for serial, menu := range emulatorItems {
 		if !visibleSerials[serial] {
 			menu.root.Hide()
+			delete(emulatorLastError, serial)
+			clearDiagOnce("emulator-noroot:" + serial)
 		}
+	}
+
+	syncEmulatorNoticeItems(discovery)
+}
+
+func setEmulatorStatusPlaceholder(title, tooltip string) {
+	if mNoEmulators == nil {
+		mNoEmulators = mEmulators.AddSubMenuItem(title, tooltip)
+	} else {
+		mNoEmulators.SetTitle(title)
+		mNoEmulators.SetTooltip(tooltip)
+		mNoEmulators.Show()
+	}
+	mNoEmulators.Disable()
+}
+
+func syncEmulatorNoticeItems(discovery AdbDiscovery) {
+	if len(discovery.OfflineEmulators) > 0 {
+		list := formatDeviceListTooltip(discovery.OfflineEmulators)
+		logDiagOnce("emulator-offline", "WARN", "emulator", "Starting/offline Android emulator(s): %s", list)
+		title := fmt.Sprintf("Starting/offline emulators (%d) — wait for boot", len(discovery.OfflineEmulators))
+		tip := fmt.Sprintf("Not ready yet: %s", list)
+		if mOfflineEmulators == nil {
+			mOfflineEmulators = mEmulators.AddSubMenuItem(title, tip)
+		} else {
+			mOfflineEmulators.SetTitle(title)
+			mOfflineEmulators.SetTooltip(tip)
+			mOfflineEmulators.Show()
+		}
+		mOfflineEmulators.Disable()
+	} else {
+		clearDiagOnce("emulator-offline")
+		if mOfflineEmulators != nil {
+			mOfflineEmulators.Hide()
+		}
+	}
+
+	if len(discovery.PhysicalDevices) > 0 {
+		list := formatDeviceListTooltip(discovery.PhysicalDevices)
+		logDiagOnce("emulator-physical-devices", "WARN", "emulator", "Unsupported physical Android device(s) connected: %s (emulators only)", list)
+		title := fmt.Sprintf("Physical devices (%d) — Unsupported (emulators only)", len(discovery.PhysicalDevices))
+		tip := fmt.Sprintf("Connected: %s. Physical Android devices are not supported: system CA install requires a rootable userdebug emulator and proxy uses 10.0.2.2 (emulator-only).", list)
+		if mPhysicalDevices == nil {
+			mPhysicalDevices = mEmulators.AddSubMenuItem(title, tip)
+		} else {
+			mPhysicalDevices.SetTitle(title)
+			mPhysicalDevices.SetTooltip(tip)
+			mPhysicalDevices.Show()
+		}
+		mPhysicalDevices.Disable()
+	} else {
+		clearDiagOnce("emulator-physical-devices")
+		if mPhysicalDevices != nil {
+			mPhysicalDevices.Hide()
+		}
+	}
+}
+
+func hideEmulatorNoticeItems() {
+	if mOfflineEmulators != nil {
+		mOfflineEmulators.Hide()
+	}
+	if mPhysicalDevices != nil {
+		mPhysicalDevices.Hide()
 	}
 }
 
@@ -591,9 +806,15 @@ func updateStatus() {
 	statusText = fmt.Sprintf("%s | Profile: %s", statusText, profileName)
 	if len(warnings) > 0 {
 		statusText = fmt.Sprintf("%s | Warnings: %d", statusText, len(warnings))
+		logDiagOnce("profile-active-warnings", "WARN", "profiles", "Active profile %q warnings: %s", profileName, strings.Join(warnings, "; "))
+	} else {
+		clearDiagOnce("profile-active-warnings")
 	}
 	if len(loadWarnings) > 0 {
 		statusText = fmt.Sprintf("%s | Profile load warnings: %d", statusText, len(loadWarnings))
+		logDiagOnce("profile-load-warnings", "WARN", "profiles", "Profile load warnings: %s", strings.Join(loadWarnings, "; "))
+	} else {
+		clearDiagOnce("profile-load-warnings")
 	}
 	if transientStatus != "" {
 		if time.Now().Before(transientStatusUntil) {
