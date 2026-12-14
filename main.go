@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -20,6 +23,9 @@ var (
 	mEditProfile  *systray.MenuItem
 	mOpenScripts  *systray.MenuItem
 	mViewFlows     *systray.MenuItem
+	mClearFlows    *systray.MenuItem
+	mExportHar     *systray.MenuItem
+	mPastCaptures  *systray.MenuItem
 	mRevealLogs    *systray.MenuItem
 	mOpenDiagLog   *systray.MenuItem
 	mRevealDiagLog *systray.MenuItem
@@ -71,6 +77,24 @@ var (
 	transientStatusUntil time.Time
 )
 
+type harExportOutcome struct {
+	res      harExportResult
+	err      error
+	fromLive bool
+}
+
+var (
+	pastCaptureSlots [maxLogFiles]*systray.MenuItem
+	pastCapturePaths [maxLogFiles]string
+	mNoPastCaptures  *systray.MenuItem
+	mOpenExportsDir  *systray.MenuItem
+	pastCaptureSlotC = make(chan int, 32)
+	clearFlowsDoneC  = make(chan error, 4)
+	harExportDoneC   = make(chan harExportOutcome, 4)
+	harExporting     bool
+	clearingFlows    bool
+)
+
 // Track cert state for click handler
 var (
 	certInstalled bool
@@ -115,6 +139,10 @@ func onReady() {
 	systray.AddSeparator()
 
 	mViewFlows = systray.AddMenuItem("View Flows (Web UI)", "Open mitmweb interface in browser")
+	mClearFlows = systray.AddMenuItem("Clear Flows", "Clear live flows in mitmweb (like DevTools Clear; raw .mitm log is preserved)")
+	mExportHar = systray.AddMenuItem("Export Flows as HAR", "Export current live flows to ~/Downloads as .har (respects Clear Flows)")
+	mPastCaptures = systray.AddMenuItem("Export Past Capture as HAR", "Convert a saved .mitm session in logs/ to ~/Downloads as .har")
+	initPastCapturesSubmenu()
 	mRevealLogs = systray.AddMenuItem("Reveal Flow Logs Folder", "Open folder containing captured .mitm flow logs")
 	mOpenDiagLog = systray.AddMenuItem("Open Diagnostics Log", "Open diagnostics.log with app warnings, errors, and action history")
 	mRevealDiagLog = systray.AddMenuItem("Reveal Diagnostics Log", "Highlight diagnostics.log in Finder / File Explorer")
@@ -220,6 +248,109 @@ func onReady() {
 						logDiagError("app", "failed to open Web UI URL: %v", err)
 					}
 				}
+
+			case <-mClearFlows.ClickedCh:
+				if clearingFlows || harExporting {
+					continue
+				}
+				clearingFlows = true
+				mClearFlows.Disable()
+				mExportHar.Disable()
+				setTransientStatus("Clearing live flows…")
+				updateStatus()
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), mitmwebHTTPTimeout)
+					defer cancel()
+					clearFlowsDoneC <- clearLiveFlowsWithClient(ctx, defaultMitmwebClient())
+				}()
+
+			case err := <-clearFlowsDoneC:
+				clearingFlows = false
+				if err != nil {
+					setTransientStatus("Failed to clear flows — see diagnostics.log")
+				} else {
+					setTransientStatus("Cleared live flows (raw .mitm log preserved)")
+				}
+				updateStatus()
+
+			case <-mExportHar.ClickedCh:
+				if harExporting || clearingFlows {
+					continue
+				}
+				_, webCompatible := selectedProfileCompatibility()
+				liveWebUI := isWebUIAvailable() && webCompatible
+				activeLog := getCurrentLogPath()
+				logsDirectory := getLogsDirectory()
+				exportsDir := getHarExportsDirectory()
+
+				harExporting = true
+				setTransientStatus("Exporting flows to HAR…")
+				updateStatus()
+
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), harConvertTimeout)
+					defer cancel()
+					res, err := exportCurrentFlowsWithClient(ctx, defaultMitmwebClient(), liveWebUI, activeLog, logsDirectory, exportsDir)
+					harExportDoneC <- harExportOutcome{res: res, err: err, fromLive: liveWebUI}
+				}()
+
+			case slotIdx := <-pastCaptureSlotC:
+				if slotIdx == -1 {
+					exportsDir := getHarExportsDirectory()
+					if err := revealInFileManager(exportsDir); err != nil {
+						logDiagError("har", "failed to open exports folder %q: %v", exportsDir, err)
+						setTransientStatus(fmt.Sprintf("Failed to open exports folder: %v", err))
+					} else {
+						logDiagInfo("har", "opened exports folder %q", exportsDir)
+						setTransientStatus("Opened Downloads folder")
+					}
+					updateStatus()
+					continue
+				}
+				if harExporting || clearingFlows || slotIdx < 0 || slotIdx >= len(pastCapturePaths) {
+					continue
+				}
+				sourcePath := pastCapturePaths[slotIdx]
+				if sourcePath == "" {
+					continue
+				}
+				exportsDir := getHarExportsDirectory()
+				harExporting = true
+				setTransientStatus("Exporting past capture to HAR…")
+				updateStatus()
+
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), harConvertTimeout)
+					defer cancel()
+					res, err := exportPastCaptureToHar(ctx, sourcePath, exportsDir)
+					harExportDoneC <- harExportOutcome{res: res, err: err, fromLive: false}
+				}()
+
+			case outcome := <-harExportDoneC:
+				harExporting = false
+				switch {
+				case errors.Is(outcome.err, errNoFlowsToExport):
+					if outcome.fromLive {
+						setTransientStatus("No flows in current view to export")
+					} else {
+						setTransientStatus("No captured flows to export")
+					}
+				case errors.Is(outcome.err, errMitmdumpMissing):
+					setTransientStatus("HAR export failed: mitmdump not found in PATH")
+				case outcome.err != nil:
+					setTransientStatus("HAR export failed — see diagnostics.log")
+				default:
+					if revealErr := revealFileInFileManager(outcome.res.OutputPath); revealErr != nil {
+						logDiagError("har", "exported HAR %q but failed to reveal in file manager: %v", outcome.res.OutputPath, revealErr)
+					}
+					filename := filepath.Base(outcome.res.OutputPath)
+					if outcome.res.Source == "live-fallback" {
+						setTransientStatus("Exported HAR (from saved log): " + filename)
+					} else {
+						setTransientStatus("Exported HAR: " + filename)
+					}
+				}
+				updateStatus()
 
 			case <-mRevealLogs.ClickedCh:
 				if err := ensureLogsDir(); err != nil {
@@ -772,6 +903,15 @@ func disableAllActions() {
 	mStopMitm.Disable()
 	mEnableProxy.Disable()
 	mDisableProxy.Disable()
+	if mClearFlows != nil {
+		mClearFlows.Disable()
+	}
+	if mExportHar != nil {
+		mExportHar.Disable()
+	}
+	if mPastCaptures != nil {
+		mPastCaptures.Disable()
+	}
 	if mSimulators != nil {
 		mSimulators.Disable()
 	}
@@ -855,6 +995,8 @@ func updateStatus() {
 		mViewFlows.Disable()
 	}
 
+	syncHarMenuItems(mitmRunning, webCompatible)
+
 	// Update cert menu items based on installation and trust status
 	certInstalled = isCertInstalled()
 	certTrusted = isCertTrusted()
@@ -896,4 +1038,160 @@ func disableProxy() string {
 		return fmt.Sprintf("Failed to disable proxy: %v", err)
 	}
 	return "Proxy disabled"
+}
+
+func initPastCapturesSubmenu() {
+	if mPastCaptures == nil {
+		return
+	}
+	mNoPastCaptures = mPastCaptures.AddSubMenuItem("No captured sessions yet", "Start mitmproxy to capture HTTP/HTTPS flows")
+	mNoPastCaptures.Disable()
+
+	for i := 0; i < maxLogFiles; i++ {
+		slot := mPastCaptures.AddSubMenuItem("", "Convert this .mitm session to HAR")
+		slot.Hide()
+		pastCaptureSlots[i] = slot
+		wirePastCaptureSlot(i, slot)
+	}
+
+	mOpenExportsDir = mPastCaptures.AddSubMenuItem("Open Downloads Folder", "Open the default HAR export folder in Finder / File Explorer")
+	wirePastCaptureSlot(-1, mOpenExportsDir)
+}
+
+func wirePastCaptureSlot(slotIdx int, menuItem *systray.MenuItem) {
+	go func() {
+		for range menuItem.ClickedCh {
+			select {
+			case pastCaptureSlotC <- slotIdx:
+			default:
+			}
+		}
+	}()
+}
+
+func syncHarMenuItems(mitmRunning, webCompatible bool) {
+	if mClearFlows == nil || mExportHar == nil || mPastCaptures == nil {
+		return
+	}
+
+	liveWebUI := isWebUIAvailable() && webCompatible
+	mitmdumpFound := findMitmdumpBinary() != ""
+	if !mitmdumpFound {
+		logDiagOnce("har-mitmdump-missing", "WARN", "har", "mitmdump not found in PATH; HAR export actions disabled")
+	} else {
+		clearDiagOnce("har-mitmdump-missing")
+	}
+
+	sessions := listCaptureSessions(getLogsDirectory(), getCurrentLogPath(), mitmRunning, maxLogFiles)
+	latestNonEmpty, hasNonEmpty := latestNonEmptyCaptureSession(sessions)
+
+	// 1. Clear Flows
+	switch {
+	case clearingFlows:
+		mClearFlows.SetTitle("Clearing Flows…")
+		mClearFlows.SetTooltip("Clearing live flows in mitmweb")
+		mClearFlows.Disable()
+	case harExporting:
+		mClearFlows.SetTitle("Clear Flows")
+		mClearFlows.SetTooltip("Wait for HAR export to finish")
+		mClearFlows.Disable()
+	case liveWebUI:
+		mClearFlows.SetTitle("Clear Flows")
+		mClearFlows.SetTooltip("Clear live flows in mitmweb (like DevTools Clear; raw .mitm log is preserved)")
+		mClearFlows.Enable()
+	default:
+		mClearFlows.SetTitle("Clear Flows")
+		if mitmRunning && !webCompatible {
+			mClearFlows.SetTooltip("Disabled: active profile overrides default mitmweb host/port/password")
+		} else {
+			mClearFlows.SetTooltip("Requires running mitmweb")
+		}
+		mClearFlows.Disable()
+	}
+
+	// 2. Primary Export HAR action
+	switch {
+	case harExporting:
+		mExportHar.SetTitle("Exporting HAR…")
+		mExportHar.SetTooltip("Converting captured flows to HAR in ~/Downloads")
+		mExportHar.Disable()
+	case clearingFlows:
+		mExportHar.SetTitle("Export Flows as HAR")
+		mExportHar.SetTooltip("Wait for Clear Flows to finish")
+		mExportHar.Disable()
+	case !mitmdumpFound:
+		mExportHar.SetTitle("Export Flows as HAR — mitmdump not found")
+		mExportHar.SetTooltip("Install mitmproxy (mitmdump) on PATH to export HAR files")
+		mExportHar.Disable()
+	case liveWebUI:
+		mExportHar.SetTitle("Export Flows as HAR")
+		mExportHar.SetTooltip("Export current live mitmweb flows to ~/Downloads as .har (respects Clear Flows)")
+		mExportHar.Enable()
+	case hasNonEmpty:
+		mExportHar.SetTitle(fmt.Sprintf("Export Latest Capture as HAR (%s)", formatByteSize(latestNonEmpty.SizeBytes)))
+		mExportHar.SetTooltip(fmt.Sprintf("Convert %s to ~/Downloads as .har", latestNonEmpty.Filename))
+		mExportHar.Enable()
+	default:
+		mExportHar.SetTitle("Export Flows as HAR — No captures yet")
+		mExportHar.SetTooltip("Start mitmproxy and capture traffic first")
+		mExportHar.Disable()
+	}
+
+	// 3. Past Captures submenu
+	if harExporting || clearingFlows {
+		mPastCaptures.Disable()
+	} else {
+		mPastCaptures.Enable()
+	}
+
+	now := time.Now()
+	if len(sessions) == 0 {
+		if mNoPastCaptures != nil {
+			mNoPastCaptures.Show()
+			mNoPastCaptures.Disable()
+		}
+	} else if mNoPastCaptures != nil {
+		mNoPastCaptures.Hide()
+	}
+
+	for i := 0; i < maxLogFiles; i++ {
+		slot := pastCaptureSlots[i]
+		if slot == nil {
+			continue
+		}
+		if i >= len(sessions) {
+			pastCapturePaths[i] = ""
+			slot.Hide()
+			continue
+		}
+		s := sessions[i]
+		pastCapturePaths[i] = s.Path
+		slot.SetTitle(formatCaptureSessionLabel(s, now))
+		slot.Show()
+		if s.SizeBytes == 0 {
+			slot.SetTooltip(fmt.Sprintf("%s has no captured flows yet", s.Filename))
+			slot.Disable()
+		} else if !mitmdumpFound {
+			slot.SetTooltip("mitmdump not found in PATH")
+			slot.Disable()
+		} else {
+			if s.IsLive {
+				slot.SetTooltip(fmt.Sprintf("Export full unfiltered live session log (%s) to ~/Downloads as .har", s.Filename))
+			} else {
+				slot.SetTooltip(fmt.Sprintf("Convert %s to ~/Downloads as .har", s.Filename))
+			}
+			slot.Enable()
+		}
+	}
+
+	if mOpenExportsDir != nil {
+		exportsDir := getHarExportsDirectory()
+		if filepath.Base(exportsDir) == "Downloads" {
+			mOpenExportsDir.SetTitle("Open Downloads Folder")
+		} else {
+			mOpenExportsDir.SetTitle("Open HAR Exports Folder")
+		}
+		mOpenExportsDir.SetTooltip(fmt.Sprintf("Open %s in Finder / File Explorer", exportsDir))
+		mOpenExportsDir.Enable()
+	}
 }

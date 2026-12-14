@@ -141,8 +141,8 @@ func startMitm() string {
 
 func stopMitm() string {
 	if mitmProcess != nil {
-		if err := mitmProcess.Kill(); err != nil {
-			return fmt.Sprintf("Failed to kill mitmproxy: %v", err)
+		if err := terminateProcessGracefully(mitmProcess, 2*time.Second); err != nil {
+			return fmt.Sprintf("Failed to stop mitmproxy: %v", err)
 		}
 		mitmProcess = nil
 		mitmCmd = nil

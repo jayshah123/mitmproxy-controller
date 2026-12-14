@@ -27,6 +27,8 @@ Cross-platform system tray app for controlling mitmproxy and system proxy settin
 ├── emulator_test.go    # Unit tests for subject_hash_old and DisplayName
 ├── diagnostics.go      # Rotating diagnostics.log writer for warnings, errors, and action history
 ├── diagnostics_test.go # Unit tests for diagnostics logger
+├── har.go              # mitmweb Clear Flows client + snapshot-safe HAR export pipeline
+├── har_test.go         # Unit + live E2E tests for Clear Flows, HAR export, and diagnostics logging
 ├── open_darwin.go      # macOS URL/file opening (open command)
 ├── open_windows.go     # Windows URL/file opening (rundll32/explorer)
 ├── go.mod              # Go module definition
@@ -84,6 +86,12 @@ go mod tidy
   - Writes timestamped `[INFO]` / `[WARN]` / `[ERROR]` entries to `diagnostics.log` in `getControllerDataDirectory()` (`~/Library/Application Support/mitmproxy-controller/diagnostics.log` on macOS, `%APPDATA%\mitmproxy-controller\diagnostics.log` on Windows)
   - Auto-rotates to `diagnostics.log.1` at 2 MiB; `logDiagOnce()` / `clearDiagOnce()` prevent 5-second poll loops from spamming repeated warnings
   - Accessible directly from the tray via **Open Diagnostics Log** and **Reveal Diagnostics Log**
+
+- `har.go` - Clear Flows & HAR Export:
+  - `mitmwebClient` (`ClearFlows` via `POST /clear`, `DumpFlows` via `GET /flows/dump`) using stdlib `net/http` + `cookiejar`, authenticating via `/?token=<webPassword>` and supplying double-submit `_xsrf` cookie + `X-XSRFToken` + `Origin`/`Sec-Fetch-Site: same-origin`
+  - `exportCurrentFlowsWithClient()` / `exportPastCaptureToHar()` — snapshot-safe, atomic-rename HAR conversion via `mitmdump --no-server -r <snapshot.mitm> --set hardump=<out.har.tmp>` into `~/Downloads` (fallback to `logsDir`), with automatic live→disk fallback on `mitmweb` HTTP errors and full `[har]` diagnostics logging
+  - `listCaptureSessions()` / `formatCaptureSessionLabel()` — discovers last 10 `.mitm` sessions for the fixed-slot **Export Past Capture as HAR** submenu in `main.go`
+  - `terminateProcessGracefully()` in `mitm_darwin.go` sends `SIGINT` (2s grace) before `SIGKILL` so `-w` flushes cleanly on stop
 
 - `emulator.go` - Cross-platform Android emulator support (runs on macOS and Windows; `adb` does the cross-platform work):
   - `discoverAdbTargets()` / `listBootedEmulators()` - Parses `adb devices -l` into online emulators, offline/booting emulators, and unsupported physical devices (so the menu surfaces clear limitation notices)

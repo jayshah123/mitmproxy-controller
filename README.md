@@ -15,6 +15,9 @@ A cross-platform **system tray** app for controlling [mitmproxy](https://mitmpro
 - **Enable/Disable System Proxy** - Configure system proxy to route traffic through mitmproxy (127.0.0.1:8899)
 - **Service Profiles** - Select per-service addon/option overlays from tray (with restart-on-switch)
 - **View Flows (Web UI)** - Open mitmweb interface in browser (port 8898) when mitmweb is running
+- **Clear Flows** - Clear `mitmweb`'s live flow list in-place (`POST /clear`, like Chrome DevTools' Clear button) without restarting the proxy or losing the raw `.mitm` log on disk
+- **Export Flows as HAR** - One-click HAR export to `~/Downloads/mitmproxy-YYYYMMDD-HHMMSS.har` (exports only post-clear live flows via `mitmweb`'s `/flows/dump` while running, or converts the latest `.mitm` capture when stopped) and reveals the `.har` in Finder / File Explorer
+- **Export Past Capture as HAR** - Submenu listing up to 10 recent full-session `.mitm` captures in `logs/` to convert any older or pre-clear session to `.har`, plus quick access to the Downloads folder
 - **Reveal Flow Logs Folder** - Open the logs directory containing captured flow files (`.mitm`)
 - **Open Diagnostics Log** - Open `diagnostics.log` in your default log viewer/editor (creates it if missing)
 - **Reveal Diagnostics Log** - Highlight `diagnostics.log` in Finder / File Explorer alongside `diagnostics.log.1`, `profiles/`, `logs/`, and `state.json`
@@ -77,7 +80,7 @@ go build -o mitmproxy-controller
 go test ./...
 ```
 
-Unit tests cover pure-logic helpers: certificate `subject_hash_old` derivation, `adb devices` discovery parsing, emulator build capability/state parsing, CA install script generation, menu text formatting, and diagnostics log rotation/deduplication. Platform-specific shell-outs (`networksetup`, `security`, `certutil`, `simctl`, `adb`, `osascript`) are exercised manually.
+Unit tests cover pure-logic helpers: certificate `subject_hash_old` derivation, `adb devices` discovery parsing, emulator build capability/state parsing, CA install script generation, menu text formatting, diagnostics log rotation/deduplication, and HAR session discovery/formatting/mocked `mitmweb` auth. Live E2E tests (`TestE2EMitmwebClearAndHarExport`) also exercise the real `mitmweb` and `mitmdump` binaries end-to-end when installed on `PATH` (proxy capture, live HAR export, `POST /clear`, post-clear HAR filtering, live→disk fallback, graceful stop, past capture conversion, and `diagnostics.log` entries). Platform-specific shell-outs (`networksetup`, `security`, `certutil`, `simctl`, `adb`, `osascript`) are exercised manually.
 
 ## Run
 
@@ -123,6 +126,8 @@ mitmproxy-controller/
 ├── emulator_test.go     # Unit tests for subject_hash_old and display formatting
 ├── diagnostics.go       # Thread-safe rotating diagnostics.log writer (warnings, errors, action history)
 ├── diagnostics_test.go  # Unit tests for diagnostics logger rotation and deduplication
+├── har.go               # mitmweb Clear Flows client + snapshot-safe HAR export pipeline
+├── har_test.go          # Unit + live E2E tests for Clear Flows, HAR export, and diagnostics logging
 ├── open_darwin.go       # macOS URL/file opening utilities
 ├── open_windows.go      # Windows URL/file opening utilities
 ├── go.mod               # Go module definition
@@ -221,6 +226,16 @@ The cert filename is derived in pure Go using OpenSSL's legacy `subject_hash_old
 | "CA Certificate ✓ Trusted" | Fully trusted | Disabled (complete) |
 | "Remove CA Certificate" | Installed or trusted | Click to remove |
 
+## Clear Flows & HAR Export
+
+`mitmproxy-controller` supports a Chrome DevTools–style **Clear → Reproduce → Export HAR** loop directly from the tray (requires mitmproxy 10.1+):
+
+- **Clear Flows** — sends an authenticated `POST /clear` to `mitmweb` (`127.0.0.1:8898`), clearing `mitmweb`'s live flow table immediately without restarting the proxy or dropping connections. Your raw `-w` `.mitm` capture file in `logs/` remains untouched.
+- **Export Flows as HAR** — runs asynchronously (never freezes the tray), saves `mitmproxy-YYYYMMDD-HHMMSS.har` to `~/Downloads` (with automatic `-2`, `-3` collision suffixing), and highlights the file in Finder / File Explorer:
+  - **While `mitmweb` is running (default Web UI):** downloads the live view via `GET /flows/dump` (respecting **Clear Flows** and deleted flows) and converts it with `mitmdump --no-server -r <tmp.mitm> --set hardump=<out.har>`. If `mitmweb`'s HTTP endpoint ever fails, logs a warning to `diagnostics.log` and falls back to the saved `.mitm` file on disk.
+  - **When stopped or running `mitmdump`:** label updates to **Export Latest Capture as HAR (`<size>`)** and converts the latest non-empty `.mitm` session in `logs/`.
+- **Export Past Capture as HAR ▸** — lists up to 10 recent `.mitm` sessions in `logs/` with human-readable timestamps and sizes so you can always recover pre-clear traffic or older sessions, plus **Open Downloads Folder**.
+
 ## Diagnostics Log
 
 `mitmproxy-controller` writes a persistent diagnostic log to its main application data folder so warnings, errors, and action outcomes aren't lost after transient tray status messages disappear:
@@ -235,10 +250,10 @@ The cert filename is derived in pure Go using OpenSSL's legacy `subject_hash_old
 
 ### Format, rotation, and what gets logged
 
-- **Line format**: `RFC3339 [LEVEL] [component] message` (levels: `INFO`, `WARN`, `ERROR`; components: `app`, `mitm`, `proxy`, `profiles`, `cert`, `simulator`, `emulator`).
+- **Line format**: `RFC3339 [LEVEL] [component] message` (levels: `INFO`, `WARN`, `ERROR`; components: `app`, `mitm`, `proxy`, `profiles`, `cert`, `simulator`, `emulator`, `har`).
 - **Auto-rotation**: Rotates to `diagnostics.log.1` when the file reaches **2 MiB**.
-- **Deduplication**: Repeated warnings observed during the 5-second background poll (such as a non-rootable Play Store AVD, connected physical devices, missing `adb`, or profile load warnings) are logged once per state change instead of spamming the log.
-- **Recorded events**: App startup/exit, mitmproxy start/stop, system proxy toggle, profile load/active warnings and switches, host CA cert install/trust/remove, iOS simulator listing/install outcomes, Android emulator capability warnings, physical device notices, and emulator CA/proxy/reboot outcomes.
+- **Deduplication**: Repeated warnings observed during the 5-second background poll (such as a non-rootable Play Store AVD, connected physical devices, missing `adb`, missing `mitmdump`, or profile load warnings) are logged once per state change instead of spamming the log.
+- **Recorded events**: App startup/exit, mitmproxy start/stop, system proxy toggle, profile load/active warnings and switches, `Clear Flows` & HAR export outcomes (live, fallback, latest, and past captures), host CA cert install/trust/remove, iOS simulator listing/install outcomes, Android emulator capability warnings, physical device notices, and emulator CA/proxy/reboot outcomes.
 
 ## Notes
 

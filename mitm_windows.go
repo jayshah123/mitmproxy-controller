@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 func configureMitmCmd(cmd *exec.Cmd) {
@@ -17,6 +18,10 @@ func isProcessAlive(p *os.Process) bool {
 	// But Signal(0) doesn't work the same way on Windows
 	// Instead, we rely on our Wait() goroutine to clear mitmProcess
 	return p != nil
+}
+
+func terminateProcessGracefully(p *os.Process, _ time.Duration) error {
+	return p.Kill()
 }
 
 func killExistingMitmproxy() bool {
