@@ -26,6 +26,7 @@ A cross-platform **system tray** app for controlling [mitmproxy](https://mitmpro
 - **Install CA Certificate** - One-click installation of mitmproxy CA cert for HTTPS interception
 - **Install CA Certificate on Booted Simulators** - Lists booted iOS simulators and installs/trusts the mitmproxy CA cert with `simctl`
 - **Booted Android Emulators** - Lists booted Android emulators (via `adb`); per-emulator submenu to install & trust the CA cert into the system trust store, toggle the emulator's HTTP proxy at the host mitmproxy, and reboot the emulator
+- **Physical Devices (iPhone & Android)** - Unified tray submenu with opt-in **Allow LAN Devices** (`0.0.0.0:8899` while keeping Web UI on `127.0.0.1`), local **Phone Setup Guide** (pure-Go QR code, raw `.pem`/`.crt` CA cert download + SHA-256 fingerprint check, live 3-step LAN + CA-trust HTTPS probe + `mitmweb` telemetry verification), live active client monitoring (`/flows` + `/events` TLS failure hints), macOS `xcrun devicectl` iPhone discovery & CA profile check, and 1-click USB proxy (`adb reverse`) + CA push for physical Android devices
 - **Smart Menu Items** - Actions are disabled when not applicable (e.g., can't start if already running)
 - **Auto-Refresh** - Status updates every 5 seconds via background polling
 - **Manual Refresh** - "Refresh Status" menu item for immediate update
@@ -202,7 +203,7 @@ The cert filename is derived in pure Go using OpenSSL's legacy `subject_hash_old
 |--------|:-----------------:|:------------------------------:|-------|
 | **Google APIs / AOSP emulator (`userdebug` / `eng`)** | ✅ Yes | ✅ Yes | No `-writable-system` needed. System CA is an in-memory `tmpfs` overlay (re-apply after reboot); restart already-open apps if needed. Apps with custom SSL pinning still reject proxied traffic. |
 | **Google Play Store emulator (`user` / production)** | ❌ No (`[No Root]`) | ✅ Yes | Google Play builds lock out `adb root`, so the **Install CA Cert** item is shown as unavailable/disabled in the submenu. Proxy toggle still works. |
-| **Physical Android devices** | ❌ No | ❌ No | Not supported (`10.0.2.2` is emulator-only and stock devices block `adb root`). When connected, the menu shows a disabled notice: `"Physical devices (N) — Unsupported (emulators only)"`. |
+| **Physical Android devices** | User CA (via **Physical Devices**) | ✅ 1-click USB (`adb reverse`) or Wi-Fi | Managed under **Physical Devices** (no root needed for USB proxy or User CA push; Chrome & debug apps with `network_security_config` trust User CAs; stock release apps on Android 7+ ignore User CAs without root). |
 
 #### Menu indicators & error states
 
@@ -210,12 +211,23 @@ The cert filename is derived in pure Go using OpenSSL's legacy `subject_hash_old
 |-------|-----------------------|
 | `adb` not found | `"adb not found — install Android platform-tools"` |
 | Emulator still booting / offline | `"Starting/offline emulators (N) — wait for boot"` |
-| Physical Android device connected | `"Physical devices (N) — Unsupported (emulators only)"` |
+| Physical Android device connected | `"Physical Android devices (N) — See Physical Devices menu"` |
 | Google Play / `user` AVD | Submenu labeled `"<AVD> (<serial>) [No Root]"` with `"API <N> · Play Store / user · Proxy only (no root)"` and disabled CA install item |
 | mitmproxy CA cert not generated yet | `"Install CA Cert — Start mitmproxy first"` (disabled until `~/.mitmproxy/mitmproxy-ca-cert.pem` exists) |
 | Cert installed on emulator | `"CA Certificate ✓ Installed (re-apply after reboot)"` (checked live on the emulator) |
 | Proxy enabled | `"Proxy ✓ Enabled (10.0.2.2:8899)"` (or shows active custom proxy if different) |
 | Last action failed | Persists a disabled `"⚠ <error>"` item inside that emulator's submenu (full error in tooltip) until the next successful action or disconnect |
+
+### Physical Devices (iPhone & Android)
+
+The **Physical Devices** submenu provides a consistent, guided setup and live verification experience for physical iPhones and physical Android phones on both macOS and Windows:
+
+- **Allow LAN Devices (`<LAN-IP>:8899`)** — opt-in persisted toggle (`state.json`) that binds mitmproxy's proxy listener to `0.0.0.0:8899` while keeping `mitmweb` (`127.0.0.1:8898`) strictly localhost-only with a random per-launch password. In LAN mode, an auto-loaded `lan_loopback_guard.py` addon blocks non-loopback LAN clients from proxying to host loopback services (`127.0.0.0/8`, `::1`, `localhost`, and DNS-rebound loopback names) or `mitmweb`, while mitmproxy's default `block_global` blocks public/global client IPs (note: CGNAT `100.64.0.0/10` ranges such as Tailscale may be rejected by older Python builds under `block_global`). Disable LAN mode on untrusted/public Wi-Fi networks.
+- **Open Phone Setup Guide (QR & Verify)...** — starts an embedded local HTTP (`:8897`) + ephemeral CA-signed HTTPS probe (`:8896`) server and opens a desktop guide (isolated via a per-launch localhost session cookie + CSRF token) with:
+  - **iPhone (iOS)** and **Android** tabs with tailored checklists, copyable `Server`/`Port`, a pure-Go scannable **QR code**, and the **CA SHA-256 fingerprint** to verify before trusting.
+  - **Direct raw CA cert download** (`mitmproxy-ca-cert.pem` for iOS Safari / `mitmproxy-ca-cert.crt` for Android) over LAN **before** proxy settings are configured — no `.mobileconfig` needed and no `mitm.it` catch-22.
+  - **Live 3-Step Verification** on both phone and desktop: `1. LAN Reachable ✓` → `2. CA Full-Trust ✓` (cryptographic HTTPS leaf-cert probe) → `3. Traffic Routing ✓` (`mitmweb` `/flows` & `/events` fresh probe nonce + TLS failure diagnostics).
+- **Live Tray Status** — displays active mobile clients observed in `mitmweb` (`HTTPS ✓` vs `⚠ HTTPS Untrusted`), connected iPhones on macOS via async `xcrun devicectl` (including parallel CA profile checks when CoreDevice profile services are exposed), and connected physical Android devices via `adb` with **1-click USB Proxy** (`adb reverse tcp:8899` + `global http_proxy` — note that USB-reversed traffic arrives at mitmproxy as host loopback so local dev services are reachable, and disable before unplugging/rebooting), **Disable Device Proxy** (including automatic detection & recovery if a phone reboots/unplugs with a stale `127.0.0.1:8899` proxy), and **Push CA Cert to Downloads**. All views are backed by a unified per-device `PhysicalDeviceRegistry` keeping iOS and Android verification strictly isolated.
 
 ### Menu States
 

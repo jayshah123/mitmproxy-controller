@@ -38,7 +38,7 @@ type mitmwebClient struct {
 func defaultMitmwebClient() *mitmwebClient {
 	return &mitmwebClient{
 		baseURL:  fmt.Sprintf("http://%s:%s", proxyHost, webUIPort),
-		password: webPassword,
+		password: getMitmWebPassword(),
 		timeout:  mitmwebHTTPTimeout,
 	}
 }
@@ -74,6 +74,11 @@ func (c *mitmwebClient) authenticatedSession(ctx context.Context) (*http.Client,
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		// Avoid leaking the ?token=<webPassword> query parameter from *url.Error into diagnostics.log.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			return nil, "", fmt.Errorf("connect to mitmweb at %s: %w", c.baseURL, urlErr.Err)
+		}
 		return nil, "", fmt.Errorf("connect to mitmweb at %s: %w", c.baseURL, err)
 	}
 	defer resp.Body.Close()

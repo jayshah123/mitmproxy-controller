@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,11 +40,14 @@ type profileFile struct {
 
 type controllerState struct {
 	SelectedProfileID string `json:"selected_profile_id"`
+	AllowLAN          bool   `json:"allow_lan,omitempty"`
 }
 
 var (
+	stateMu           sync.RWMutex
 	serviceProfiles   []ServiceProfile
 	selectedProfileID = defaultProfileID
+	allowLANEnabled   bool
 	profileWarnings   []string
 )
 
@@ -67,12 +71,19 @@ func initProfiles() error {
 	if err := loadProfilesFromDisk(); err != nil {
 		return err
 	}
-	stateID := loadSelectedProfileID()
-	if hasProfile(stateID) {
-		selectedProfileID = stateID
+	st := loadControllerState()
+	needSave := false
+	stateMu.Lock()
+	allowLANEnabled = st.AllowLAN
+	if hasProfileLocked(st.SelectedProfileID) {
+		selectedProfileID = st.SelectedProfileID
 	} else {
 		selectedProfileID = defaultProfileID
-		_ = saveSelectedProfileID(selectedProfileID)
+		needSave = true
+	}
+	stateMu.Unlock()
+	if needSave {
+		_ = saveControllerState()
 	}
 	return nil
 }
@@ -82,12 +93,13 @@ func loadProfilesFromDisk() error {
 	if err != nil {
 		return err
 	}
+	stateMu.Lock()
 	serviceProfiles = profiles
 	profileWarnings = warnings
-
-	if !hasProfile(selectedProfileID) {
+	if !hasProfileLocked(selectedProfileID) {
 		selectedProfileID = defaultProfileID
 	}
+	stateMu.Unlock()
 	return nil
 }
 
@@ -233,17 +245,21 @@ func populateProfileDerivedFields(profile *ServiceProfile) {
 		}
 	}
 
-	profile.ProxyCompat = isOptionCompatible(profile.SetOptions, "listen_host", proxyHost) &&
-		isOptionCompatible(profile.SetOptions, "listen_port", proxyPort)
+	profile.ProxyCompat = isListenHostCompatible(profile.SetOptions) &&
+		isOptionCompatible(profile.SetOptions, "listen_port", proxyPort) &&
+		isModeProxyCompatible(profile.Mode)
 	profile.WebUICompat = isOptionCompatible(profile.SetOptions, "web_host", proxyHost) &&
 		isOptionCompatible(profile.SetOptions, "web_port", webUIPort) &&
-		isOptionCompatible(profile.SetOptions, "web_password", webPassword)
+		isOptionCompatible(profile.SetOptions, "web_password", getMitmWebPassword())
 
 	if !profile.ProxyCompat {
-		profile.Warnings = append(profile.Warnings, "proxy actions disabled (listen_host/listen_port override)")
+		profile.Warnings = append(profile.Warnings, "proxy actions disabled (listen_host/listen_port/mode override)")
 	}
 	if !profile.WebUICompat {
 		profile.Warnings = append(profile.Warnings, "web UI action disabled (web host/port/password override)")
+	}
+	if v, ok := profile.SetOptions["block_global"]; ok && strings.EqualFold(strings.TrimSpace(v), "false") {
+		profile.Warnings = append(profile.Warnings, "block_global=false allows non-private IPs when LAN mode is enabled")
 	}
 	if _, hasConfdir := profile.SetOptions["confdir"]; hasConfdir {
 		profile.Warnings = append(profile.Warnings, "confdir override ignored in profile set_options")
@@ -319,46 +335,122 @@ func sortProfiles(profiles []ServiceProfile) {
 	})
 }
 
-func loadSelectedProfileID() string {
+func loadControllerState() controllerState {
 	statePath := getStatePath()
 	content, err := os.ReadFile(statePath)
 	if err != nil {
-		return defaultProfileID
+		return controllerState{SelectedProfileID: defaultProfileID}
 	}
 
 	var state controllerState
 	if err := json.Unmarshal(content, &state); err != nil {
-		return defaultProfileID
+		return controllerState{SelectedProfileID: defaultProfileID}
 	}
 
 	id := sanitizeProfileID(state.SelectedProfileID)
 	if id == "" {
-		return defaultProfileID
+		id = defaultProfileID
 	}
-	return id
+	state.SelectedProfileID = id
+	return state
 }
 
-func saveSelectedProfileID(profileID string) error {
+func loadSelectedProfileID() string {
+	return loadControllerState().SelectedProfileID
+}
+
+func writeControllerStateFile(state controllerState) error {
 	if err := os.MkdirAll(getControllerDataDirectory(), 0755); err != nil {
 		return err
 	}
-
-	state := controllerState{SelectedProfileID: profileID}
 	payload, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
-
 	return os.WriteFile(getStatePath(), payload, 0644)
 }
 
+func saveControllerState() error {
+	stateMu.RLock()
+	state := controllerState{
+		SelectedProfileID: selectedProfileID,
+		AllowLAN:          allowLANEnabled,
+	}
+	stateMu.RUnlock()
+	return writeControllerStateFile(state)
+}
+
+func saveSelectedProfileID(profileID string) error {
+	stateMu.RLock()
+	target := controllerState{
+		SelectedProfileID: profileID,
+		AllowLAN:          allowLANEnabled,
+	}
+	stateMu.RUnlock()
+	if err := writeControllerStateFile(target); err != nil {
+		return err
+	}
+	stateMu.Lock()
+	selectedProfileID = profileID
+	stateMu.Unlock()
+	return nil
+}
+
+func isAllowLANEnabled() bool {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return allowLANEnabled
+}
+
+// setAllowLANEnabled persists the preference before committing in-memory state
+// so a disk write failure never silently alters runtime listen_host behavior.
+func setAllowLANEnabled(enabled bool) error {
+	stateMu.RLock()
+	target := controllerState{
+		SelectedProfileID: selectedProfileID,
+		AllowLAN:          enabled,
+	}
+	stateMu.RUnlock()
+	if err := writeControllerStateFile(target); err != nil {
+		return err
+	}
+	stateMu.Lock()
+	allowLANEnabled = enabled
+	stateMu.Unlock()
+	return nil
+}
+
+func cloneServiceProfile(p ServiceProfile) ServiceProfile {
+	cp := p
+	if p.Scripts != nil {
+		cp.Scripts = append([]string(nil), p.Scripts...)
+	}
+	if p.ScriptPaths != nil {
+		cp.ScriptPaths = append([]string(nil), p.ScriptPaths...)
+	}
+	if p.Warnings != nil {
+		cp.Warnings = append([]string(nil), p.Warnings...)
+	}
+	if p.SetOptions != nil {
+		cp.SetOptions = make(map[string]string, len(p.SetOptions))
+		for k, v := range p.SetOptions {
+			cp.SetOptions[k] = v
+		}
+	}
+	return cp
+}
+
 func listProfiles() []ServiceProfile {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
 	out := make([]ServiceProfile, len(serviceProfiles))
-	copy(out, serviceProfiles)
+	for i, p := range serviceProfiles {
+		out[i] = cloneServiceProfile(p)
+	}
 	return out
 }
 
-func hasProfile(profileID string) bool {
+func hasProfileLocked(profileID string) bool {
 	for _, p := range serviceProfiles {
 		if p.ID == profileID {
 			return true
@@ -367,10 +459,24 @@ func hasProfile(profileID string) bool {
 	return false
 }
 
+func hasProfile(profileID string) bool {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return hasProfileLocked(profileID)
+}
+
+func getSelectedProfileID() string {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return selectedProfileID
+}
+
 func getSelectedProfile() (ServiceProfile, bool) {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
 	for _, p := range serviceProfiles {
 		if p.ID == selectedProfileID {
-			return p, true
+			return cloneServiceProfile(p), true
 		}
 	}
 	return ServiceProfile{}, false
@@ -384,14 +490,15 @@ func setSelectedProfile(profileID string) error {
 	if !hasProfile(profileID) {
 		return fmt.Errorf("profile %q not found", profileID)
 	}
-	selectedProfileID = profileID
 	return saveSelectedProfileID(profileID)
 }
 
 func getProfileByID(profileID string) (ServiceProfile, bool) {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
 	for _, p := range serviceProfiles {
 		if p.ID == profileID {
-			return p, true
+			return cloneServiceProfile(p), true
 		}
 	}
 	return ServiceProfile{}, false
@@ -457,15 +564,67 @@ func selectedProfileCompatibility() (proxyCompatible bool, webUICompatible bool)
 	return p.ProxyCompat, p.WebUICompat
 }
 
-func isOptionCompatible(options map[string]string, key, expected string) bool {
-	value, ok := options[key]
-	if !ok {
+func parseModeEndpointOverride(mode string) (hasOverride bool, host string, port string) {
+	trimmed := strings.TrimSpace(mode)
+	idx := strings.LastIndex(trimmed, "@")
+	if idx < 0 {
+		return false, "", ""
+	}
+	spec := strings.TrimSpace(trimmed[idx+1:])
+	if spec == "" {
+		return false, "", ""
+	}
+	if strings.Contains(spec, ":") {
+		// Handle [::]:8899 or 0.0.0.0:8899
+		if strings.HasPrefix(spec, "[") {
+			end := strings.Index(spec, "]")
+			if end > 0 {
+				host = spec[1:end]
+				if end+1 < len(spec) && spec[end+1] == ':' {
+					port = spec[end+2:]
+				}
+				return true, host, port
+			}
+		}
+		parts := strings.SplitN(spec, ":", 2)
+		return true, strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	}
+	return true, "", spec
+}
+
+func isModeProxyCompatible(mode string) bool {
+	hasOverride, host, port := parseModeEndpointOverride(mode)
+	if !hasOverride {
 		return true
 	}
-	return strings.TrimSpace(value) == expected
+	if port != "" && port != proxyPort {
+		return false
+	}
+	return host == "" || host == proxyHost || host == proxyLANHost || host == "::"
+}
+
+func isListenHostCompatible(options map[string]string) bool {
+	for k, v := range options {
+		if strings.EqualFold(strings.TrimSpace(k), "listen_host") {
+			trimmed := strings.TrimSpace(v)
+			return trimmed == "" || trimmed == proxyHost || trimmed == proxyLANHost || trimmed == "::"
+		}
+	}
+	return true
+}
+
+func isOptionCompatible(options map[string]string, key, expected string) bool {
+	for k, v := range options {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return strings.TrimSpace(v) == expected
+		}
+	}
+	return true
 }
 
 func profileLoadWarnings() []string {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
 	out := make([]string, len(profileWarnings))
 	copy(out, profileWarnings)
 	return out

@@ -35,6 +35,7 @@ var (
 	mRemoveCert   *systray.MenuItem
 	mSimulators   *systray.MenuItem
 	mEmulators    *systray.MenuItem
+	mPhysical     *systray.MenuItem
 )
 
 var (
@@ -70,6 +71,48 @@ var (
 	mNoEmulators      *systray.MenuItem
 	mOfflineEmulators *systray.MenuItem
 	mPhysicalDevices  *systray.MenuItem
+)
+
+const maxActiveLANClientSlots = 5
+
+type iosDeviceMenu struct {
+	root          *systray.MenuItem
+	hostStatus    *systray.MenuItem
+	caStatus      *systray.MenuItem
+	trafficStatus *systray.MenuItem
+	openSetup     *systray.MenuItem
+}
+
+type androidPhysicalMenu struct {
+	root           *systray.MenuItem
+	proxyStatus    *systray.MenuItem
+	caStatus       *systray.MenuItem
+	lastError      *systray.MenuItem
+	enableUSBProxy *systray.MenuItem
+	disableProxy   *systray.MenuItem
+	pushCert       *systray.MenuItem
+	openSetup      *systray.MenuItem
+}
+
+type physicalAction struct {
+	Kind     string // "toggle_lan", "copy_lan", "open_setup", "android_usb_proxy", "android_disable_proxy", "android_push_cert"
+	Serial   string
+	Platform string // "ios" or "android"
+}
+
+var (
+	mAllowLAN            *systray.MenuItem
+	mCopyLANAddr         *systray.MenuItem
+	mOpenMobileSetup     *systray.MenuItem
+	mActiveClientsHeader *systray.MenuItem
+	activeClientSlots    [maxActiveLANClientSlots]*systray.MenuItem
+	mIOSDevicesHeader    *systray.MenuItem
+	iosDeviceItems       = map[string]*iosDeviceMenu{}
+	mAndroidPhysHeader   *systray.MenuItem
+	androidPhysItems     = map[string]*androidPhysicalMenu{}
+	androidPhysLastError = map[string]string{}
+	physicalActionC      = make(chan physicalAction, 32)
+	hostRefreshC         = make(chan struct{}, 4)
 )
 
 var (
@@ -155,8 +198,23 @@ func onReady() {
 	mRemoveCert = systray.AddMenuItem("Remove CA Certificate", "Remove mitmproxy CA cert from system")
 	mSimulators = systray.AddMenuItem("Booted Simulators", "Install and trust mitmproxy CA cert on a booted simulator")
 	syncBootedSimulatorSubmenu()
-	mEmulators = systray.AddMenuItem("Booted Emulators", "Manage booted Android emulators (CA install requires Google APIs/userdebug AVD; proxy works on all emulators; physical devices unsupported)")
+	mEmulators = systray.AddMenuItem("Booted Emulators", "Manage booted Android emulators (CA install requires Google APIs/userdebug AVD; proxy works on all emulators)")
 	syncBootedEmulatorSubmenu()
+	mPhysical = systray.AddMenuItem("Physical Devices (LAN: Off)", "Configure and verify proxy & CA trust on physical iPhone and Android devices")
+	initPhysicalDevicesSubmenu()
+
+	// Start async background pollers so devicectl, adb physical inspection, and mitmweb telemetry never block the tray loop.
+	startMobileTelemetryPoller()
+	startIOSDevicePoller()
+	startAndroidPhysicalPoller()
+	appMobileSetupServer.mu.Lock()
+	appMobileSetupServer.onHostStateHook = func() {
+		select {
+		case hostRefreshC <- struct{}{}:
+		default:
+		}
+	}
+	appMobileSetupServer.mu.Unlock()
 
 	systray.AddSeparator()
 
@@ -477,6 +535,17 @@ func onReady() {
 				}
 				updateStatus()
 
+			case <-hostRefreshC:
+				updateStatus()
+
+			case act := <-physicalActionC:
+				handlePhysicalDeviceAction(act)
+				updateStatus()
+
+			case out := <-physicalResultC:
+				applyPhysicalActionOutcome(out)
+				updateStatus()
+
 			case <-mRefresh.ClickedCh:
 				if err := loadProfilesFromDisk(); err != nil {
 					logDiagError("profiles", "failed to refresh profiles: %v", err)
@@ -484,6 +553,8 @@ func onReady() {
 				} else {
 					syncProfileSubmenu()
 				}
+				triggerIOSDeviceRefresh()
+				triggerAndroidPhysicalRefresh()
 				updateStatus()
 
 			case <-mQuit.ClickedCh:
@@ -497,6 +568,7 @@ func onReady() {
 
 func syncProfileSubmenu() {
 	profiles := listProfiles()
+	curSelected := getSelectedProfileID()
 	visibleIDs := make(map[string]bool, len(profiles))
 
 	for _, profile := range profiles {
@@ -504,7 +576,7 @@ func syncProfileSubmenu() {
 		visibleIDs[p.ID] = true
 		item, ok := profileItems[p.ID]
 		if !ok {
-			item = mProfiles.AddSubMenuItemCheckbox(p.Name, p.ID, p.ID == selectedProfileID)
+			item = mProfiles.AddSubMenuItemCheckbox(p.Name, p.ID, p.ID == curSelected)
 			profileItems[p.ID] = item
 			wireProfileSelection(p.ID, item)
 		} else {
@@ -512,7 +584,7 @@ func syncProfileSubmenu() {
 			item.Show()
 		}
 
-		if p.ID == selectedProfileID {
+		if p.ID == curSelected {
 			item.Check()
 		} else {
 			item.Uncheck()
@@ -806,9 +878,9 @@ func syncEmulatorNoticeItems(discovery AdbDiscovery) {
 
 	if len(discovery.PhysicalDevices) > 0 {
 		list := formatDeviceListTooltip(discovery.PhysicalDevices)
-		logDiagOnce("emulator-physical-devices", "WARN", "emulator", "Unsupported physical Android device(s) connected: %s (emulators only)", list)
-		title := fmt.Sprintf("Physical devices (%d) — Unsupported (emulators only)", len(discovery.PhysicalDevices))
-		tip := fmt.Sprintf("Connected: %s. Physical Android devices are not supported: system CA install requires a rootable userdebug emulator and proxy uses 10.0.2.2 (emulator-only).", list)
+		clearDiagOnce("emulator-physical-devices")
+		title := fmt.Sprintf("Physical Android devices (%d) — See Physical Devices menu", len(discovery.PhysicalDevices))
+		tip := fmt.Sprintf("Connected: %s. Manage USB proxy (adb reverse), CA cert push, and live verification under Physical Devices.", list)
 		if mPhysicalDevices == nil {
 			mPhysicalDevices = mEmulators.AddSubMenuItem(title, tip)
 		} else {
@@ -868,7 +940,7 @@ func wireProfileSelection(id string, menuItem *systray.MenuItem) {
 }
 
 func applyProfileSelection(profileID string) string {
-	if profileID == selectedProfileID {
+	if profileID == getSelectedProfileID() {
 		return fmt.Sprintf("Service profile already selected: %s", selectedProfileName())
 	}
 
@@ -876,8 +948,9 @@ func applyProfileSelection(profileID string) string {
 		return fmt.Sprintf("Failed to select profile: %v", err)
 	}
 
+	curSelected := getSelectedProfileID()
 	for id, item := range profileItems {
-		if id == selectedProfileID {
+		if id == curSelected {
 			item.Check()
 		} else {
 			item.Uncheck()
@@ -895,7 +968,10 @@ func applyProfileSelection(profileID string) string {
 }
 
 func onExit() {
-	// Cleanup if needed
+	stopMobileTelemetryPoller()
+	stopIOSDevicePoller()
+	stopAndroidPhysicalPoller()
+	appMobileSetupServer.Stop()
 }
 
 func disableAllActions() {
@@ -917,6 +993,9 @@ func disableAllActions() {
 	}
 	if mEmulators != nil {
 		mEmulators.Disable()
+	}
+	if mPhysical != nil {
+		mPhysical.Disable()
 	}
 }
 
@@ -967,6 +1046,7 @@ func updateStatus() {
 	mProfiles.SetTitle(fmt.Sprintf("Service Profile: %s", profileName))
 	syncBootedSimulatorSubmenu()
 	syncBootedEmulatorSubmenu()
+	syncPhysicalDevicesSubmenu()
 
 	// Enable/disable menu items based on current state
 	if mitmRunning {

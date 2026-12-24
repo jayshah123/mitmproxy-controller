@@ -6,22 +6,84 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
+)
+
+const (
+	winProcessQueryLimitedInformation = 0x1000
+	winStillActiveExitCode            = 259
+	winCtrlBreakEvent                 = 1
+)
+
+var (
+	winKernel32                  = syscall.NewLazyDLL("kernel32.dll")
+	procGetExitCodeProcess       = winKernel32.NewProc("GetExitCodeProcess")
+	procGenerateConsoleCtrlEvent = winKernel32.NewProc("GenerateConsoleCtrlEvent")
 )
 
 func configureMitmCmd(cmd *exec.Cmd) {
-	// No special configuration needed for Windows
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+	}
 }
 
 func isProcessAlive(p *os.Process) bool {
-	// On Windows, FindProcess always succeeds, so we try to signal
-	// But Signal(0) doesn't work the same way on Windows
-	// Instead, we rely on our Wait() goroutine to clear mitmProcess
-	return p != nil
+	if p == nil || p.Pid <= 0 {
+		return false
+	}
+	h, err := syscall.OpenProcess(winProcessQueryLimitedInformation, false, uint32(p.Pid))
+	if err != nil {
+		return false
+	}
+	defer syscall.CloseHandle(h)
+
+	var exitCode uint32
+	r1, _, _ := procGetExitCodeProcess.Call(uintptr(h), uintptr(unsafe.Pointer(&exitCode)))
+	return r1 != 0 && exitCode == winStillActiveExitCode
 }
 
-func terminateProcessGracefully(p *os.Process, _ time.Duration) error {
-	return p.Kill()
+func terminateProcessGracefully(p *os.Process, timeout time.Duration) error {
+	if p == nil {
+		return nil
+	}
+	if !isProcessAlive(p) {
+		return nil
+	}
+
+	// Try sending CTRL_BREAK_EVENT to the child's dedicated process group first so
+	// mitmproxy can flush and close its `-w` flow file cleanly before exiting.
+	if p.Pid > 0 {
+		r1, _, _ := procGenerateConsoleCtrlEvent.Call(uintptr(winCtrlBreakEvent), uintptr(uint32(p.Pid)))
+		if r1 != 0 {
+			deadline := time.Now().Add(timeout)
+			for time.Now().Before(deadline) {
+				if !isProcessAlive(p) {
+					return nil
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			logDiagWarn("mitm", "mitmproxy did not exit within %s after CTRL_BREAK; terminating process", timeout)
+		}
+	}
+
+	if err := p.Kill(); err != nil && isProcessAlive(p) {
+		return err
+	}
+	// Wait briefly for the OS to terminate the process and release listening sockets.
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !isProcessAlive(p) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil
 }
 
 func killExistingMitmproxy() bool {
@@ -29,12 +91,16 @@ func killExistingMitmproxy() bool {
 	processes := []string{"mitmdump.exe", "mitmproxy.exe", "mitmweb.exe"}
 
 	for _, proc := range processes {
-		out, err := exec.Command("tasklist", "/FI", "IMAGENAME eq "+proc, "/FO", "CSV", "/NH").Output()
+		listCmd := exec.Command("tasklist", "/FI", "IMAGENAME eq "+proc, "/FO", "CSV", "/NH")
+		hideCmdWindow(listCmd)
+		out, err := listCmd.Output()
 		if err != nil {
 			continue
 		}
-		if strings.Contains(string(out), proc) {
-			exec.Command("taskkill", "/F", "/IM", proc).Run()
+		if strings.Contains(strings.ToLower(string(out)), strings.ToLower(proc)) {
+			killCmd := exec.Command("taskkill", "/F", "/IM", proc)
+			hideCmdWindow(killCmd)
+			_ = killCmd.Run()
 			killed = true
 		}
 	}
@@ -46,8 +112,10 @@ func checkExistingMitmproxy() bool {
 	processes := []string{"mitmdump.exe", "mitmproxy.exe", "mitmweb.exe"}
 
 	for _, proc := range processes {
-		out, _ := exec.Command("tasklist", "/FI", "IMAGENAME eq "+proc, "/FO", "CSV", "/NH").Output()
-		if strings.Contains(string(out), proc) {
+		listCmd := exec.Command("tasklist", "/FI", "IMAGENAME eq "+proc, "/FO", "CSV", "/NH")
+		hideCmdWindow(listCmd)
+		out, _ := listCmd.Output()
+		if strings.Contains(strings.ToLower(string(out)), strings.ToLower(proc)) {
 			return true
 		}
 	}

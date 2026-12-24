@@ -14,9 +14,10 @@ Cross-platform system tray app for controlling mitmproxy and system proxy settin
 
 ```
 ├── main.go             # Shared systray UI and menu handling
-├── mitm.go             # Shared mitmproxy process control + log management
-├── mitm_darwin.go      # macOS process utilities (pgrep, signal)
-├── mitm_windows.go     # Windows process utilities (tasklist, taskkill)
+├── mitm.go             # Shared mitmproxy process control, random web password, LAN loopback guard addon + log management
+├── mitm_darwin.go      # macOS process utilities (ps exact binary matching, graceful SIGINT)
+├── mitm_darwin_test.go # macOS unit tests for external mitmproxy process matching
+├── mitm_windows.go     # Windows process utilities (GetExitCodeProcess, CTRL_BREAK, tasklist/taskkill)
 ├── proxy_darwin.go     # macOS proxy config (networksetup)
 ├── proxy_windows.go    # Windows proxy config (registry + WinINet)
 ├── cert_darwin.go      # macOS CA cert install (Keychain + security CLI)
@@ -25,6 +26,19 @@ Cross-platform system tray app for controlling mitmproxy and system proxy settin
 ├── simulator_windows.go # No-op simulator stubs on Windows
 ├── emulator.go         # Cross-platform Android emulator support (adb-based)
 ├── emulator_test.go    # Unit tests for subject_hash_old and DisplayName
+├── android_physical.go # Cross-platform physical Android device support (adb reverse USB proxy, CA push)
+├── ios_device.go       # Physical iOS/iPadOS devicectl JSON parsers & device models
+├── ios_device_darwin.go  # macOS async xcrun devicectl poller & CA profile checks
+├── ios_device_windows.go # Windows no-op devicectl stubs
+├── device_registry.go  # Unified thread-safe PhysicalDeviceRegistry (per-device reconciliation & platform-scoped verification)
+├── mobile_lan.go       # LAN IP detection & streaming mitmweb /flows + /events live telemetry
+├── mobile_qr.go        # Pure-Go ISO/IEC 18004 QR code SVG generator (EC Level M, V1-V6)
+├── mobile_tls_probe.go # Ephemeral in-memory CA-signed leaf cert for live HTTPS CA-trust verification
+├── mobile_setup_server.go # Embedded HTTP/HTTPS Phone Setup Guide & live verification portal
+├── physical_menu.go    # Unified Physical Devices systray submenu & async action handlers
+├── mobile_devices_test.go # Unit + live E2E + simulator/emulator regression tests
+├── clipboard_darwin.go / clipboard_windows.go # Platform clipboard helpers
+├── cmd_hide_darwin.go / cmd_hide_windows.go   # Hide console windows for background CLI calls on Windows
 ├── diagnostics.go      # Rotating diagnostics.log writer for warnings, errors, and action history
 ├── diagnostics_test.go # Unit tests for diagnostics logger
 ├── har.go              # mitmweb Clear Flows client + snapshot-safe HAR export pipeline
