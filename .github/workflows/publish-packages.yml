@@ -2,11 +2,11 @@ name: publish-packages
 
 on:
   release:
-    types: [published, released]
+    types: [published, released, prereleased]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (for manual runs), e.g. v1.2.3"
+        description: "Release tag to publish (for manual runs), e.g. v1.2.3 or v0.6.0-rc.1"
         required: false
         type: string
 
@@ -55,6 +55,27 @@ jobs:
         uses: mislav/bump-homebrew-formula-action@v3
         with:
           formula-name: mitmproxy-controller
+          homebrew-tap: jayshah123/homebrew-tap
+          tag-name: ${{ needs.resolve-tag.outputs.tag }}
+          download-url: https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-tag.outputs.tag }}/mitmproxy-controller_darwin_arm64.tar.gz
+
+  homebrew-rc:
+    name: Update Homebrew RC Formula
+    needs: [resolve-tag]
+    if: ${{ contains(needs.resolve-tag.outputs.tag, '-rc') }}
+    runs-on: ubuntu-latest
+    env:
+      COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Skip when token is missing
+        if: env.COMMITTER_TOKEN == ''
+        run: echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew RC publish."
+
+      - name: Bump Homebrew RC formula
+        if: env.COMMITTER_TOKEN != ''
+        uses: mislav/bump-homebrew-formula-action@v3
+        with:
+          formula-name: mitmproxy-controller-rc
           homebrew-tap: jayshah123/homebrew-tap
           tag-name: ${{ needs.resolve-tag.outputs.tag }}
           download-url: https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-tag.outputs.tag }}/mitmproxy-controller_darwin_arm64.tar.gz

@@ -69,6 +69,22 @@ mitmproxy-controller
 brew upgrade jayshah123/tap/mitmproxy-controller
 ```
 
+### Release Candidate (RC) Test Channel (macOS)
+
+To test upcoming `-rc` pre-releases without replacing the stable channel:
+
+```bash
+# if stable is already installed, unlink it first
+brew unlink mitmproxy-controller
+
+# install or upgrade RC channel
+brew install jayshah123/tap/mitmproxy-controller-rc
+brew upgrade jayshah123/tap/mitmproxy-controller-rc
+
+# switch back to stable anytime
+brew unlink mitmproxy-controller-rc && brew link mitmproxy-controller
+```
+
 ## Build
 
 ```bash
