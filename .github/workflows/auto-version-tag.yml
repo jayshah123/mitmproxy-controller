@@ -50,7 +50,9 @@ jobs:
             exit 0
           fi
 
-          latest_tag="$(git tag --list 'v*' --sort=-v:refname | head -n1)"
+          # Only consider stable vX.Y.Z tags so pre-release tags (e.g. v0.6.0-rc.1)
+          # never break semver arithmetic or skip minor versions when merging to main.
+          latest_tag="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
           if [ -z "$latest_tag" ]; then
             latest_tag="v0.0.0"
           fi
