@@ -25,9 +25,10 @@ type BootedEmulator struct {
 }
 
 type AdbDeviceInfo struct {
-	Serial string
-	State  string // "device", "offline", "unauthorized", etc.
-	Model  string
+	Serial    string
+	State     string // "device", "offline", "unauthorized", etc.
+	Model     string
+	Transport string // "usb", "wifi", or ""
 }
 
 func (d AdbDeviceInfo) DisplayName() string {
@@ -185,10 +186,19 @@ func parseAdbDevicesOutput(out string) AdbDiscovery {
 		serial := fields[0]
 		state := fields[1]
 		model := ""
+		hasUSBField := false
 		for _, f := range fields[2:] {
 			if strings.HasPrefix(f, "model:") {
 				model = strings.TrimPrefix(f, "model:")
+			} else if strings.HasPrefix(f, "usb:") {
+				hasUSBField = true
 			}
+		}
+		transport := "usb"
+		if strings.Contains(serial, ":") || strings.Contains(serial, "_adb-tls-connect") {
+			transport = "wifi"
+		} else if hasUSBField {
+			transport = "usb"
 		}
 
 		if strings.HasPrefix(serial, "emulator-") {
@@ -199,18 +209,20 @@ func parseAdbDevicesOutput(out string) AdbDiscovery {
 				})
 			} else {
 				discovery.OfflineEmulators = append(discovery.OfflineEmulators, AdbDeviceInfo{
-					Serial: serial,
-					State:  state,
-					Model:  model,
+					Serial:    serial,
+					State:     state,
+					Model:     model,
+					Transport: transport,
 				})
 			}
 			continue
 		}
 
 		discovery.PhysicalDevices = append(discovery.PhysicalDevices, AdbDeviceInfo{
-			Serial: serial,
-			State:  state,
-			Model:  model,
+			Serial:    serial,
+			State:     state,
+			Model:     model,
+			Transport: transport,
 		})
 	}
 	return discovery

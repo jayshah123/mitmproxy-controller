@@ -31,32 +31,229 @@ var (
 	// Match genuine iOS/iPadOS User-Agents without false-matching macOS CFNetwork apps.
 	iosUARegex = regexp.MustCompile(`(?i)\b(iphone|ipad|ipod|crios|fxios|iphone os|cpu os|ios/\d|ios\s+\d)\b`)
 
-	lanNetCacheMu   sync.RWMutex
-	lanNetCachedAt  time.Time
-	lanNetUsableIPs []net.IP
-	lanNetPrimaryIP string
+	lanNetCacheMu        sync.RWMutex
+	lanNetCachedAt       time.Time
+	lanNetUsableIPs      []net.IP
+	lanNetPrimaryIP      string
+	lanNetPrimaryEndp    LANEndpoint
+	lanNetHasPrimaryEndp bool
+	lanNetEndpoints      []LANEndpoint
+
+	selectedLANIPMu sync.RWMutex
+	selectedLANIP   string // empty = automatic
 )
 
+// LANEndpoint describes a usable host IPv4 LAN address with its interface and real CIDR subnet.
+type LANEndpoint struct {
+	Interface   string `json:"interface"`
+	Kind        string `json:"kind"` // "wifi", "ethernet", "lan", "vpn"
+	IP          string `json:"ip"`
+	CIDR        string `json:"cidr"`
+	Subnet      string `json:"subnet"`
+	Virtual     bool   `json:"virtual"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+func setPreferredLANIP(ip string) error {
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" {
+		selectedLANIPMu.Lock()
+		selectedLANIP = ""
+		selectedLANIPMu.Unlock()
+		return nil
+	}
+	for _, ep := range listLANEndpoints() {
+		if ep.IP == trimmed {
+			selectedLANIPMu.Lock()
+			selectedLANIP = trimmed
+			selectedLANIPMu.Unlock()
+			return nil
+		}
+	}
+	return fmt.Errorf("address %q is not an active local LAN interface", trimmed)
+}
+
+func getPreferredLANIP() string {
+	selectedLANIPMu.RLock()
+	defer selectedLANIPMu.RUnlock()
+	return selectedLANIP
+}
+
+// listLANEndpoints returns all usable non-loopback IPv4 interfaces ranked for phone setup,
+// boosting any non-virtual subnet that contains a connected online Android device's WiFiIP.
+func listLANEndpoints() []LANEndpoint {
+	_, _, primaryEndp, hasPrimary, raw := getCachedLANNetworkDetails()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]LANEndpoint, len(raw))
+	copy(out, raw)
+
+	// Collect connected Android Wi-Fi IPs to boost a matching host subnet when multiple NICs exist.
+	androidDevs, _, _ := appDeviceRegistry.GetAndroidDevices()
+	var androidWiFiIPs []string
+	for _, ad := range androidDevs {
+		if ad.Online() && ad.WiFiIP != "" {
+			androidWiFiIPs = append(androidWiFiIPs, ad.WiFiIP)
+		}
+	}
+
+	bestIdx := -1
+	bestScore := -100000
+	for i := range out {
+		ep := &out[i]
+		score := scoreLANInterface(ep.Interface, net.ParseIP(ep.IP).To4())
+		if hasPrimary && ep.IP == primaryEndp.IP && !ep.Virtual {
+			score += 25
+		}
+		if !ep.Virtual && ep.Subnet != "" {
+			for _, aip := range androidWiFiIPs {
+				if isIPInCIDR(aip, ep.Subnet) {
+					score += 40
+					break
+				}
+			}
+		}
+		if !ep.Virtual && score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		out[bestIdx].Recommended = true
+		if bestIdx > 0 {
+			rec := out[bestIdx]
+			copy(out[1:bestIdx+1], out[0:bestIdx])
+			out[0] = rec
+		}
+	}
+	return out
+}
+
+// detectEffectiveLANEndpoint returns the user-selected LAN endpoint if still active,
+// otherwise the top-ranked automatic LAN endpoint.
+func detectEffectiveLANEndpoint() (endp LANEndpoint, ok bool, manual bool) {
+	endpoints := listLANEndpoints()
+	pref := getPreferredLANIP()
+	if pref != "" {
+		for _, ep := range endpoints {
+			if ep.IP == pref {
+				return ep, true, true
+			}
+		}
+	}
+	if len(endpoints) > 0 {
+		return endpoints[0], true, false
+	}
+	pe, has := detectPrimaryLANEndpoint()
+	return pe, has, false
+}
+
+// resolveRequestLocalLANIP extracts the local host IPv4 address a mobile HTTP request
+// actually connected to (via http.LocalAddrContextKey), validated against live host
+// interfaces so untrusted Host headers are never reflected.
+func resolveRequestLocalLANIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok || localAddr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(localAddr.String()))
+	if err != nil {
+		host = strings.TrimSpace(localAddr.String())
+	}
+	host = strings.TrimPrefix(strings.Trim(host, "[]"), "::ffff:")
+	if host == "" || isLoopbackIPString(host) {
+		return ""
+	}
+	parsed := net.ParseIP(host)
+	if parsed == nil {
+		return ""
+	}
+	v4 := parsed.To4()
+	if v4 == nil {
+		return ""
+	}
+	for _, local := range listAllUsableLANIPs() {
+		if local.Equal(v4) {
+			return v4.String()
+		}
+	}
+	return ""
+}
+
 func getCachedLANNetworkInfo() (usable []net.IP, primary string) {
+	usable, primary, _, _, _ = getCachedLANNetworkDetails()
+	return usable, primary
+}
+
+func getCachedLANNetworkDetails() (usable []net.IP, primary string, primaryEndp LANEndpoint, hasPrimary bool, endpoints []LANEndpoint) {
 	lanNetCacheMu.RLock()
 	if !lanNetCachedAt.IsZero() && time.Since(lanNetCachedAt) < lanInterfaceCacheTTL {
-		out := make([]net.IP, len(lanNetUsableIPs))
-		copy(out, lanNetUsableIPs)
+		outIPs := make([]net.IP, len(lanNetUsableIPs))
+		copy(outIPs, lanNetUsableIPs)
+		outEndps := make([]LANEndpoint, len(lanNetEndpoints))
+		copy(outEndps, lanNetEndpoints)
 		p := lanNetPrimaryIP
+		pe := lanNetPrimaryEndp
+		hp := lanNetHasPrimaryEndp
 		lanNetCacheMu.RUnlock()
-		return out, p
+		return outIPs, p, pe, hp, outEndps
 	}
 	lanNetCacheMu.RUnlock()
 
-	computedIPs, computedPrimary := scanLANNetworkInterfaces()
+	computedIPs, computedPrimary, computedPE, computedHasPE, computedEndps := scanLANNetworkInterfaces()
 	lanNetCacheMu.Lock()
 	lanNetUsableIPs = computedIPs
 	lanNetPrimaryIP = computedPrimary
+	lanNetPrimaryEndp = computedPE
+	lanNetHasPrimaryEndp = computedHasPE
+	lanNetEndpoints = computedEndps
 	lanNetCachedAt = time.Now()
-	out := make([]net.IP, len(computedIPs))
-	copy(out, computedIPs)
+	outIPs := make([]net.IP, len(computedIPs))
+	copy(outIPs, computedIPs)
+	outEndps := make([]LANEndpoint, len(computedEndps))
+	copy(outEndps, computedEndps)
 	lanNetCacheMu.Unlock()
-	return out, computedPrimary
+	return outIPs, computedPrimary, computedPE, computedHasPE, outEndps
+}
+
+// detectPrimaryLANEndpoint returns the host's best non-loopback IPv4 LAN endpoint including CIDR subnet.
+func detectPrimaryLANEndpoint() (LANEndpoint, bool) {
+	_, _, pe, ok, _ := getCachedLANNetworkDetails()
+	return pe, ok
+}
+
+// isIPInCIDR reports whether ipStr falls inside cidrStr (e.g. "192.168.1.0/24" or "10.0.0.0/23").
+func isIPInCIDR(ipStr, cidrStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidrStr))
+	if err != nil || ipNet == nil {
+		return false
+	}
+	return ipNet.Contains(ip)
+}
+
+func classifyLANInterfaceKind(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if isVirtualOrVPNInterface(lower) {
+		return "vpn"
+	}
+	if strings.Contains(lower, "wi-fi") || strings.Contains(lower, "wifi") || strings.HasPrefix(lower, "wlan") {
+		return "wifi"
+	}
+	if strings.Contains(lower, "ethernet") || strings.HasPrefix(lower, "eth") || strings.HasPrefix(lower, "local area connection") {
+		return "ethernet"
+	}
+	return "lan"
 }
 
 // listAllUsableLANIPs returns all up, non-loopback, non-link-local IPv4 addresses on this host (5s cached).
@@ -88,24 +285,26 @@ func isHostOwnIP(ip string) bool {
 	return false
 }
 
-// detectPrimaryLANIP returns the host's best non-loopback private IPv4 address (5s cached)
-// for physical phones on the same Wi-Fi/LAN to connect to, avoiding VPN/tunnel adapters.
+// detectPrimaryLANIP returns the host's effective non-loopback private IPv4 address (5s cached)
+// for physical phones on the same Wi-Fi/LAN to connect to, honoring any explicit interface pick.
 func detectPrimaryLANIP() string {
+	if ep, ok, _ := detectEffectiveLANEndpoint(); ok && ep.IP != "" {
+		return ep.IP
+	}
 	_, primary := getCachedLANNetworkInfo()
 	return primary
 }
 
-func scanLANNetworkInterfaces() ([]net.IP, string) {
+func scanLANNetworkInterfaces() ([]net.IP, string, LANEndpoint, bool, []LANEndpoint) {
 	type candidate struct {
-		ip    string
-		iface string
+		endp  LANEndpoint
 		score int
 	}
 
 	ifaces, err := net.Interfaces()
 	var usable []net.IP
 	var candidates []candidate
-	ipToIface := map[string]string{}
+	ipToEndp := map[string]LANEndpoint{}
 	if err == nil {
 		for _, iface := range ifaces {
 			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -116,21 +315,49 @@ func scanLANNetworkInterfaces() ([]net.IP, string) {
 				continue
 			}
 			for _, addr := range addrs {
-				ip := extractIPFromAddr(addr)
+				ip, mask := extractIPAndMaskFromAddr(addr)
 				if !isUsableLANIPv4(ip) {
 					continue
 				}
 				v4 := ip.To4()
 				usable = append(usable, v4)
 				ipStr := v4.String()
-				ipToIface[ipStr] = iface.Name
+				cidrStr := ""
+				subnetStr := ""
+				if mask != nil {
+					ones, bits := mask.Size()
+					if bits == 32 && ones > 0 && ones <= 32 {
+						cidrStr = fmt.Sprintf("%s/%d", ipStr, ones)
+						subnetIP := v4.Mask(mask)
+						subnetStr = fmt.Sprintf("%s/%d", subnetIP.String(), ones)
+					}
+				}
+				endp := LANEndpoint{
+					Interface: iface.Name,
+					Kind:      classifyLANInterfaceKind(iface.Name),
+					IP:        ipStr,
+					CIDR:      cidrStr,
+					Subnet:    subnetStr,
+					Virtual:   isVirtualOrVPNInterface(iface.Name),
+				}
+				ipToEndp[ipStr] = endp
 				candidates = append(candidates, candidate{
-					ip:    ipStr,
-					iface: iface.Name,
+					endp:  endp,
 					score: scoreLANInterface(iface.Name, v4),
 				})
 			}
 		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].score != candidates[j].score {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].endp.IP < candidates[j].endp.IP
+	})
+	endpoints := make([]LANEndpoint, 0, len(candidates))
+	for _, c := range candidates {
+		endpoints = append(endpoints, c.endp)
 	}
 
 	// Fast path: ask the kernel which source IPv4 it would use for outbound traffic
@@ -145,35 +372,37 @@ func scanLANNetworkInterfaces() ([]net.IP, string) {
 		_ = conn.Close()
 		if ok && localAddr != nil && isUsableLANIPv4(localAddr.IP) {
 			ipStr := localAddr.IP.To4().String()
-			ifaceName := ipToIface[ipStr]
-			if !isVirtualOrVPNInterface(ifaceName) {
-				return usable, ipStr
+			endp, found := ipToEndp[ipStr]
+			if !found {
+				endp = LANEndpoint{IP: ipStr, Kind: "lan"}
+			}
+			if !endp.Virtual {
+				return usable, ipStr, endp, true, endpoints
 			}
 			break
 		}
 	}
 
 	if len(candidates) == 0 {
-		return usable, ""
+		return usable, "", LANEndpoint{}, false, endpoints
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
-		}
-		return candidates[i].ip < candidates[j].ip
-	})
-	return usable, candidates[0].ip
+	return usable, candidates[0].endp.IP, candidates[0].endp, true, endpoints
+}
+
+func extractIPAndMaskFromAddr(addr net.Addr) (net.IP, net.IPMask) {
+	switch v := addr.(type) {
+	case *net.IPNet:
+		return v.IP, v.Mask
+	case *net.IPAddr:
+		return v.IP, nil
+	default:
+		return nil, nil
+	}
 }
 
 func extractIPFromAddr(addr net.Addr) net.IP {
-	switch v := addr.(type) {
-	case *net.IPNet:
-		return v.IP
-	case *net.IPAddr:
-		return v.IP
-	default:
-		return nil
-	}
+	ip, _ := extractIPAndMaskFromAddr(addr)
+	return ip
 }
 
 func isUsableLANIPv4(ip net.IP) bool {

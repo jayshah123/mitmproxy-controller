@@ -110,6 +110,7 @@ type SetupSession struct {
 	SID                    string    `json:"sid"`
 	ClientIP               string    `json:"client_ip"`
 	Platform               string    `json:"platform"` // "ios" or "android"
+	AttemptID              string    `json:"attempt_id,omitempty"`
 	LANSeenAt              time.Time `json:"lan_seen_at"`
 	CATrustedAt            time.Time `json:"ca_trusted_at"`
 	CATrustedNonce         string    `json:"-"`
@@ -126,6 +127,11 @@ type DeviceVerification struct {
 	SID                  string `json:"sid,omitempty"`
 	Platform             string `json:"platform,omitempty"`
 	ClientIP             string `json:"client_ip,omitempty"`
+	AttemptID            string `json:"attempt_id,omitempty"`
+	AttemptMatched       bool   `json:"attempt_matched,omitempty"`
+	SetupPageReached     bool   `json:"setup_page_reached"`
+	SetupPageLive        bool   `json:"setup_page_live"`
+	SetupSeenAgeSec      int    `json:"setup_seen_age_sec,omitempty"`
 	LANOK                bool   `json:"lan_ok"`
 	CATrusted            bool   `json:"ca_trusted"`
 	ProxyOK              bool   `json:"proxy_ok"`
@@ -360,8 +366,18 @@ func caTrustRecordMatches(rec caTrustRecord, sid, platform string, now time.Time
 // TouchSetupSession creates or updates a phone's browser setup session, preserving
 // its real phone IP when requests hairpin through local mitmproxy.
 func (r *PhysicalDeviceRegistry) TouchSetupSession(sid, callerIP, platform string, now time.Time) (*SetupSession, error) {
+	return r.TouchSetupSessionWithAttempt(sid, callerIP, platform, "", now)
+}
+
+// TouchSetupSessionWithAttempt creates or updates a phone's browser setup session
+// and optionally associates a per-attempt QR correlation token (attemptID).
+func (r *PhysicalDeviceRegistry) TouchSetupSessionWithAttempt(sid, callerIP, platform, attemptID string, now time.Time) (*SetupSession, error) {
 	plat := normalizeDevicePlatform(platform)
 	hairpinned := isHostOwnIP(callerIP)
+	validAttempt := ""
+	if isValidAttemptID(attemptID) {
+		validAttempt = attemptID
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -393,6 +409,9 @@ func (r *PhysicalDeviceRegistry) TouchSetupSession(sid, callerIP, platform strin
 		sess.Platform = plat
 		r.latestSIDByPlatform[plat] = sess.SID
 	}
+	if validAttempt != "" {
+		sess.AttemptID = validAttempt
+	}
 	sess.LANSeenAt = now
 
 	if len(r.sessions) > maxVerifySessions {
@@ -410,6 +429,7 @@ func (r *PhysicalDeviceRegistry) TouchSetupSession(sid, callerIP, platform strin
 		if oldestKey != "" {
 			delete(r.sessions, oldestKey)
 			clearDiagOnce("mobile-setup-open-" + oldestKey)
+			clearDiagOnce("mobile-ping-" + oldestKey)
 			clearDiagOnce("mobile-verify-" + oldestKey)
 		}
 	}
@@ -858,6 +878,14 @@ func evaluateDeviceVerificationCore(
 			ver.ClientIP = resolveSessionRealIP(sess, nonce, telemetry)
 		}
 		if !sess.LANSeenAt.IsZero() && now.Sub(sess.LANSeenAt) <= 30*time.Minute {
+			ver.SetupPageReached = true
+			ver.AttemptID = sess.AttemptID
+			age := int(now.Sub(sess.LANSeenAt).Seconds())
+			if age < 0 {
+				age = 0
+			}
+			ver.SetupSeenAgeSec = age
+			ver.SetupPageLive = age <= 25
 			ver.LANOK = true
 		}
 		// CA trust from direct HTTPS probe (:8896).
@@ -950,11 +978,40 @@ func evaluateDeviceVerificationCore(
 // requested desktop tab platform ("ios" or "android") and optional deviceID.
 // A device from another platform is NEVER returned.
 func (s RegistrySnapshot) VerificationForDesktop(platform, selectedDeviceID string) DeviceVerification {
+	return s.VerificationForDesktopAttempt(platform, selectedDeviceID, "")
+}
+
+// VerificationForDesktopAttempt scopes verification to platform/deviceID and marks
+// AttemptMatched when the active desktop QR attempt token reached /setup.
+func (s RegistrySnapshot) VerificationForDesktopAttempt(platform, selectedDeviceID, attemptID string) DeviceVerification {
 	plat := normalizeDevicePlatform(platform)
+	validAttempt := ""
+	if isValidAttemptID(attemptID) {
+		validAttempt = attemptID
+	}
+	annotate := func(v DeviceVerification) DeviceVerification {
+		if validAttempt != "" && v.SetupPageReached && v.AttemptID == validAttempt {
+			v.AttemptMatched = true
+		}
+		return v
+	}
+
 	if selectedDeviceID != "" {
 		for _, dev := range s.Devices {
 			if dev.ID == selectedDeviceID && (plat == "" || dev.Platform == plat) {
-				return dev.Verification
+				return annotate(dev.Verification)
+			}
+		}
+	}
+
+	// If a specific QR attempt token matched a device on this platform, prefer it directly.
+	if validAttempt != "" {
+		for _, dev := range s.Devices {
+			if plat != "" && dev.Platform != plat {
+				continue
+			}
+			if dev.Verification.SetupPageReached && dev.Verification.AttemptID == validAttempt {
+				return annotate(dev.Verification)
 			}
 		}
 	}
@@ -977,13 +1034,13 @@ func (s RegistrySnapshot) VerificationForDesktop(platform, selectedDeviceID stri
 			}
 		}
 		if len(hwOnly) == 1 {
-			return hwOnly[0].Verification
+			return annotate(hwOnly[0].Verification)
 		}
 		return DeviceVerification{Platform: plat}
 	}
 
 	if len(candidates) == 1 {
-		return candidates[0].Verification
+		return annotate(candidates[0].Verification)
 	}
 
 	// Multiple active devices of the same platform: prefer one with an explicit QR setup session;
@@ -998,7 +1055,7 @@ func (s RegistrySnapshot) VerificationForDesktop(platform, selectedDeviceID stri
 		sort.Slice(withSession, func(i, j int) bool {
 			return withSession[i].LastActivity.After(withSession[j].LastActivity)
 		})
-		return withSession[0].Verification
+		return annotate(withSession[0].Verification)
 	}
 
 	return DeviceVerification{

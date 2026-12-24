@@ -404,6 +404,33 @@ func TestParsePhysicalAndroidStateReverseAndSerialValidation(t *testing.T) {
 	if !strings.Contains(staleDev.ProxySummary(""), "Stuck") {
 		t.Errorf("expected recovery warning in ProxySummary for stale USB proxy, got %q", staleDev.ProxySummary(""))
 	}
+
+	// Verify Android cellular/VPN default route NEVER pollutes WiFiIP, and disabled Wi-Fi clears WiFiIP.
+	cellRaw := "PROXY=:0\nREL=15\nSDK=35\nWIFI_STATE=disabled\nWIFI_IP=192.168.1.99/24\nROUTE_IFACE=rmnet_data0\nROUTE_IP=10.88.14.2\n"
+	cellSt := parsePhysicalAndroidStateDetails(cellRaw)
+	if cellSt.WiFiState != "disabled" || cellSt.WiFiIP != "" {
+		t.Errorf("disabled Wi-Fi + cellular route must not set WiFiIP: got %+v", cellSt)
+	}
+	vpnRaw := "PROXY=:0\nREL=15\nSDK=35\nWIFI_STATE=disconnected\nWIFI_IP=\nROUTE_IFACE=tun0\nROUTE_IP=100.64.0.9\n"
+	vpnSt := parsePhysicalAndroidStateDetails(vpnRaw)
+	if vpnSt.WiFiState != "disconnected" || vpnSt.WiFiIP != "" {
+		t.Errorf("VPN default route must not set WiFiIP: got %+v", vpnSt)
+	}
+	wlanRouteRaw := "PROXY=:0\nREL=15\nSDK=35\nWIFI_STATE=connected\nWIFI_IP=\nROUTE_IFACE=wlan1\nROUTE_IP=192.168.1.88\n"
+	wlanSt := parsePhysicalAndroidStateDetails(wlanRouteRaw)
+	if wlanSt.WiFiState != "connected" || wlanSt.WiFiIP != "192.168.1.88" {
+		t.Errorf("expected wlan1 default route to populate WiFiIP: got %+v", wlanSt)
+	}
+
+	// Verify wired vs wireless ADB transport classification and CIDR subnet helper.
+	adbOut := "List of devices attached\nR3CW1234ABC            device usb:1-1 product:panther model:Pixel_7 transport_id:1\n192.168.1.55:5555      device product:husky model:Pixel_8 transport_id:2\n"
+	disc := parseAdbDevicesOutput(adbOut)
+	if len(disc.PhysicalDevices) != 2 || disc.PhysicalDevices[0].Transport != "usb" || disc.PhysicalDevices[1].Transport != "wifi" {
+		t.Errorf("unexpected ADB transport classification: %+v", disc.PhysicalDevices)
+	}
+	if !isIPInCIDR("192.168.1.30", "192.168.1.0/24") || isIPInCIDR("192.168.2.30", "192.168.1.0/24") || !isIPInCIDR("10.0.1.5", "10.0.0.0/23") {
+		t.Errorf("isIPInCIDR failed CIDR containment checks")
+	}
 }
 
 func TestPureGoQRCodeFormatInfoPenaltyAndMultiBlockVersions(t *testing.T) {
@@ -663,6 +690,238 @@ func TestMobileSetupServerSecurityTemplateQuotingAndVerification(t *testing.T) {
 	if !deskIOSSt.Verification.LANOK || !deskIOSSt.Verification.CATrusted || deskIOSSt.Verification.ClientIP != "192.168.1.105" {
 		t.Errorf("expected iOS desktop tab to show verified iPhone 192.168.1.105, got %+v", deskIOSSt.Verification)
 	}
+
+	// 6. Scanning Android QR on an iPhone MUST keep session registered as iOS (never pollute Android registry)
+	//    and render DETECTED_OS="ios" alongside plat="android" so the mobile webpage shows platform-specific status & mismatch guard.
+	reg.UpdateIOSDevices([]PhysicalIOSDevice{{
+		Identifier:         "IOS-MOBILE-1",
+		Name:               "jaysiphone16",
+		Platform:           "iOS",
+		OSVersion:          "27.3",
+		Transport:          "wired",
+		Connected:          true,
+		CAProfileChecked:   true,
+		CAProfileInstalled: true,
+	}}, true, "")
+	reqWrongQR := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/setup?p=android", nil)
+	reqWrongQR.RemoteAddr = "192.168.1.105:50018"
+	reqWrongQR.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X)")
+	recWrongQR := httptest.NewRecorder()
+	srv.handleMobilePage(recWrongQR, reqWrongQR)
+	if recWrongQR.Code != http.StatusOK {
+		t.Fatalf("/setup?p=android returned %d", recWrongQR.Code)
+	}
+	wrongBody := recWrongQR.Body.String()
+	if !strings.Contains(wrongBody, `const DETECTED_OS = "ios";`) || !strings.Contains(wrongBody, `let plat = "android";`) {
+		t.Errorf("expected mobile page to embed DETECTED_OS=ios and plat=android for mismatch guard")
+	}
+	// Android registry must STILL have 0 Android devices!
+	for _, dev := range reg.Snapshot(time.Now()).Devices {
+		if dev.Platform == "android" {
+			t.Errorf("iPhone scanning Android QR must NOT register an Android device: %+v", dev)
+		}
+	}
+	// Mobile /api/status for a LAN iPhone session must NOT leak USB devicectl hardware details
+	// (device name, OS version, CA profile status) or desktop secrets to unverified LAN clients.
+	reqMobIOS := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/api/status?sid="+sid+"&nonce="+nonce, nil)
+	reqMobIOS.RemoteAddr = "192.168.1.105:50019"
+	reqMobIOS.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X)")
+	recMobIOS := httptest.NewRecorder()
+	srv.handleStatusJSON(recMobIOS, reqMobIOS)
+	var mobIOSSt setupStatusResponse
+	_ = json.Unmarshal(recMobIOS.Body.Bytes(), &mobIOSSt)
+	if mobIOSSt.MobileDevice == nil || mobIOSSt.MobileDevice.Platform != "ios" || mobIOSSt.MobileDevice.IOSCAProfileInstalled || mobIOSSt.MobileDevice.DeviceName != "" || mobIOSSt.WebUIURL != "" {
+		t.Errorf("expected iOS mobile_device without leaking USB hardware metadata or desktop secrets, got %+v", mobIOSSt.MobileDevice)
+	}
+
+	// 7. Android session receives Android-specific mobile_device status ONLY when WiFiIP matches exact client IP,
+	//    preserving wired USB vs wireless ADB transport without leaking iOS/desktop data.
+	reg.UpdateAndroidDevices([]PhysicalAndroidDevice{{
+		Serial:           "PIXEL-MOBILE-1",
+		State:            "device",
+		Model:            "Pixel_9",
+		Transport:        "usb",
+		AndroidVersion:   "15",
+		WiFiIP:           "192.168.1.120",
+		ProxyEnabled:     true,
+		ProxyValue:       "127.0.0.1:" + proxyPort,
+		USBReverseActive: true,
+	}, {
+		Serial:         "192.168.1.121:5555",
+		State:          "device",
+		Model:          "Pixel_Wireless",
+		Transport:      "wifi",
+		AndroidVersion: "16",
+		WiFiIP:         "192.168.1.121",
+	}}, true, "")
+	andSess, err := reg.TouchSetupSession("", "192.168.1.120", "android", time.Now())
+	if err != nil {
+		t.Fatalf("TouchSetupSession android: %v", err)
+	}
+	reqMobAnd := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/api/status?sid="+andSess.SID, nil)
+	reqMobAnd.RemoteAddr = "192.168.1.120:50020"
+	reqMobAnd.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+	recMobAnd := httptest.NewRecorder()
+	srv.handleStatusJSON(recMobAnd, reqMobAnd)
+	var mobAndSt setupStatusResponse
+	_ = json.Unmarshal(recMobAnd.Body.Bytes(), &mobAndSt)
+	if mobAndSt.MobileDevice == nil || mobAndSt.MobileDevice.Platform != "android" || mobAndSt.MobileDevice.DeviceName != "Pixel_9" || mobAndSt.MobileDevice.Transport != "usb" || !mobAndSt.MobileDevice.AndroidUSBConnected || !mobAndSt.MobileDevice.AndroidUSBReverse || !mobAndSt.MobileDevice.AndroidProxyEnabled || mobAndSt.MobileDevice.IOSCAProfileInstalled || mobAndSt.WebUIURL != "" {
+		t.Errorf("expected wired Android mobile_device status without iOS/desktop leaks, got %+v", mobAndSt.MobileDevice)
+	}
+	andWifiSess, err := reg.TouchSetupSession("", "192.168.1.121", "android", time.Now())
+	if err != nil {
+		t.Fatalf("TouchSetupSession wireless android: %v", err)
+	}
+	reqMobAndWifi := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/api/status?sid="+andWifiSess.SID, nil)
+	reqMobAndWifi.RemoteAddr = "192.168.1.121:50021"
+	reqMobAndWifi.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 16; Pixel) Chrome/131.0 Mobile Safari/537.36")
+	recMobAndWifi := httptest.NewRecorder()
+	srv.handleStatusJSON(recMobAndWifi, reqMobAndWifi)
+	var mobAndWifiSt setupStatusResponse
+	_ = json.Unmarshal(recMobAndWifi.Body.Bytes(), &mobAndWifiSt)
+	if mobAndWifiSt.MobileDevice == nil || mobAndWifiSt.MobileDevice.Transport != "wifi" || mobAndWifiSt.MobileDevice.AndroidUSBConnected {
+		t.Errorf("expected wireless ADB Android to report transport=wifi and AndroidUSBConnected=false, got %+v", mobAndWifiSt.MobileDevice)
+	}
+
+	// 8. Missing/loopback LAN IP must return empty MobileURL (never a broken 127.0.0.1 QR),
+	//    /api/health must be stateless, and /api/host/self-check must require authorized desktop session.
+	if got := srv.MobileURL("", "ios"); got != "" {
+		t.Errorf("MobileURL with empty lanIP must be empty, got %q", got)
+	}
+	if got := srv.MobileURL("127.0.0.1", "ios"); got != "" {
+		t.Errorf("MobileURL with loopback lanIP must be empty, got %q", got)
+	}
+	reqHealth := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/api/health", nil)
+	recHealth := httptest.NewRecorder()
+	srv.handleHealth(recHealth, reqHealth)
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"mitmproxy-controller"`) {
+		t.Errorf("/api/health unexpected response: code=%d body=%s", recHealth.Code, recHealth.Body.String())
+	}
+	reqSelfUnauth := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/api/host/self-check", nil)
+	reqSelfUnauth.RemoteAddr = "192.168.1.105:50021"
+	recSelfUnauth := httptest.NewRecorder()
+	srv.handleHostSelfCheck(recSelfUnauth, reqSelfUnauth)
+	if recSelfUnauth.Code != http.StatusForbidden {
+		t.Errorf("/api/host/self-check from LAN client expected 403, got %d", recSelfUnauth.Code)
+	}
+	reqSelfAuth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8897/api/host/self-check", nil)
+	reqSelfAuth.RemoteAddr = "127.0.0.1:50022"
+	reqSelfAuth.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	recSelfAuth := httptest.NewRecorder()
+	srv.handleHostSelfCheck(recSelfAuth, reqSelfAuth)
+	if recSelfAuth.Code != http.StatusOK || !strings.Contains(recSelfAuth.Body.String(), `"setup_listening"`) || !strings.Contains(recSelfAuth.Body.String(), `"firewall_state"`) {
+		t.Errorf("/api/host/self-check from authorized desktop expected 200 with firewall_state, got %d: %s", recSelfAuth.Code, recSelfAuth.Body.String())
+	}
+
+	// 9. Per-attempt QR correlation (&a=<token>), LAN picker authorization, and LocalAddr validation.
+	attempt := "8d4f20c1"
+	if got := srv.MobileURLWithAttempt("192.168.1.42", "ios", attempt); !strings.Contains(got, "a="+attempt) || !strings.Contains(got, "p=ios") {
+		t.Errorf("MobileURLWithAttempt missing attempt token: %q", got)
+	}
+	reqAttempt := httptest.NewRequest(http.MethodGet, "http://192.168.1.42:8897/setup?p=ios&a="+attempt, nil)
+	reqAttempt.RemoteAddr = "192.168.1.105:50023"
+	reqAttempt.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X)")
+	recAttempt := httptest.NewRecorder()
+	srv.handleMobilePage(recAttempt, reqAttempt)
+	if recAttempt.Code != http.StatusOK || !strings.Contains(recAttempt.Body.String(), `const ATTEMPT_ID = "8d4f20c1";`) {
+		t.Errorf("expected /setup to embed ATTEMPT_ID, code=%d", recAttempt.Code)
+	}
+
+	reqDeskMatch := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8897/api/status?platform=ios&attempt="+attempt, nil)
+	reqDeskMatch.RemoteAddr = "127.0.0.1:50024"
+	reqDeskMatch.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	recDeskMatch := httptest.NewRecorder()
+	srv.handleStatusJSON(recDeskMatch, reqDeskMatch)
+	var stMatch setupStatusResponse
+	_ = json.Unmarshal(recDeskMatch.Body.Bytes(), &stMatch)
+	if !stMatch.Verification.AttemptMatched || !stMatch.Verification.SetupPageReached {
+		t.Errorf("expected AttemptMatched=true for matching QR attempt, got %+v", stMatch.Verification)
+	}
+
+	reqDeskOther := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8897/api/status?platform=ios&attempt=9999aaaa", nil)
+	reqDeskOther.RemoteAddr = "127.0.0.1:50025"
+	reqDeskOther.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	recDeskOther := httptest.NewRecorder()
+	srv.handleStatusJSON(recDeskOther, reqDeskOther)
+	var stOther setupStatusResponse
+	_ = json.Unmarshal(recDeskOther.Body.Bytes(), &stOther)
+	if stOther.Verification.AttemptMatched {
+		t.Errorf("expected AttemptMatched=false for fresh unvisited QR attempt, got %+v", stOther.Verification)
+	}
+
+	// /api/host/select-lan requires CSRF/desktop auth, rejects bogus IPs, and accepts empty Auto reset.
+	reqSelBadAuth := httptest.NewRequest(http.MethodPost, "http://192.168.1.42:8897/api/host/select-lan?ip=", nil)
+	reqSelBadAuth.RemoteAddr = "192.168.1.105:50026"
+	recSelBadAuth := httptest.NewRecorder()
+	srv.handleHostSelectLAN(recSelBadAuth, reqSelBadAuth)
+	if recSelBadAuth.Code != http.StatusForbidden {
+		t.Errorf("select-lan from LAN expected 403, got %d", recSelBadAuth.Code)
+	}
+	reqSelBogus := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8897/api/host/select-lan?ip=203.0.113.99", nil)
+	reqSelBogus.RemoteAddr = "127.0.0.1:50027"
+	reqSelBogus.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	reqSelBogus.Header.Set("X-MC-Token", srv.csrfToken)
+	recSelBogus := httptest.NewRecorder()
+	srv.handleHostSelectLAN(recSelBogus, reqSelBogus)
+	if recSelBogus.Code != http.StatusBadRequest {
+		t.Errorf("select-lan with non-local IP expected 400, got %d", recSelBogus.Code)
+	}
+	reqSelAuto := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8897/api/host/select-lan?ip=", nil)
+	reqSelAuto.RemoteAddr = "127.0.0.1:50028"
+	reqSelAuto.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	reqSelAuto.Header.Set("X-MC-Token", srv.csrfToken)
+	recSelAuto := httptest.NewRecorder()
+	srv.handleHostSelectLAN(recSelAuto, reqSelAuto)
+	if recSelAuto.Code != http.StatusOK {
+		t.Errorf("select-lan Auto reset expected 200, got %d: %s", recSelAuto.Code, recSelAuto.Body.String())
+	}
+
+	// resolveRequestLocalLANIP ignores loopback and unknown IPs.
+	reqLoop := httptest.NewRequest(http.MethodGet, "http://evil.example/setup", nil)
+	reqLoop = reqLoop.WithContext(context.WithValue(reqLoop.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8897}))
+	if got := resolveRequestLocalLANIP(reqLoop); got != "" {
+		t.Errorf("resolveRequestLocalLANIP must ignore loopback, got %q", got)
+	}
+	reqFake := httptest.NewRequest(http.MethodGet, "http://evil.example/setup", nil)
+	reqFake = reqFake.WithContext(context.WithValue(reqFake.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("203.0.113.77"), Port: 8897}))
+	if got := resolveRequestLocalLANIP(reqFake); got != "" {
+		t.Errorf("resolveRequestLocalLANIP must ignore non-host IPs, got %q", got)
+	}
+
+	// 10. Open Setup on Phone endpoints enforce CSRF/localhost auth, validate device IDs, and reject unsafe URLs.
+	if !isSafeLocalSetupURL("http://192.168.1.4:8897/setup?a=8d4f20c1&p=android") {
+		t.Errorf("expected valid local setup URL to pass isSafeLocalSetupURL")
+	}
+	for _, bad := range []string{"https://evil.example/setup", "http://192.168.1.4:8897/setup';id", "http://192.168.1.4:8897/other", "http://192.168.1.4:8897/setup?x=$(id)"} {
+		if isSafeLocalSetupURL(bad) {
+			t.Errorf("unsafe setup URL must be rejected: %q", bad)
+		}
+	}
+	reqOpenUnauth := httptest.NewRequest(http.MethodPost, "http://192.168.1.42:8897/api/ios/open-setup?id=IOS-1", nil)
+	reqOpenUnauth.RemoteAddr = "192.168.1.105:50029"
+	recOpenUnauth := httptest.NewRecorder()
+	srv.handleIOSOpenSetup(recOpenUnauth, reqOpenUnauth)
+	if recOpenUnauth.Code != http.StatusForbidden {
+		t.Errorf("/api/ios/open-setup from LAN expected 403, got %d", recOpenUnauth.Code)
+	}
+	reqOpenUnknownIOS := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8897/api/ios/open-setup?id=NO-SUCH-IOS", nil)
+	reqOpenUnknownIOS.RemoteAddr = "127.0.0.1:50030"
+	reqOpenUnknownIOS.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	reqOpenUnknownIOS.Header.Set("X-MC-Token", srv.csrfToken)
+	recOpenUnknownIOS := httptest.NewRecorder()
+	srv.handleIOSOpenSetup(recOpenUnknownIOS, reqOpenUnknownIOS)
+	if recOpenUnknownIOS.Code != http.StatusBadRequest {
+		t.Errorf("/api/ios/open-setup with unknown iOS ID expected 400, got %d", recOpenUnknownIOS.Code)
+	}
+	reqOpenUnknownAnd := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8897/api/android/open-setup?serial=NO-SUCH-AND", nil)
+	reqOpenUnknownAnd.RemoteAddr = "127.0.0.1:50031"
+	reqOpenUnknownAnd.AddCookie(&http.Cookie{Name: desktopCookieName, Value: srv.desktopToken})
+	reqOpenUnknownAnd.Header.Set("X-MC-Token", srv.csrfToken)
+	recOpenUnknownAnd := httptest.NewRecorder()
+	srv.handleAndroidOpenSetup(recOpenUnknownAnd, reqOpenUnknownAnd)
+	if recOpenUnknownAnd.Code != http.StatusBadRequest {
+		t.Errorf("/api/android/open-setup with unknown Android serial expected 400, got %d", recOpenUnknownAnd.Code)
+	}
 }
 
 func TestPhysicalDeviceRegistryPlatformIsolationAndCorrelation(t *testing.T) {
@@ -724,10 +983,15 @@ func TestPhysicalDeviceRegistryPlatformIsolationAndCorrelation(t *testing.T) {
 		t.Fatalf("expected reconciled iOS device with IP 192.168.1.30 & traffic, got %+v", iosDev)
 	}
 
-	// 2. iOS tab shows all 3 checks green; Android tab shows cleanly unverified!
+	// 2. iOS tab shows all 3 checks green (and SetupPageReached=true, SetupPageLive=true); Android tab shows cleanly unverified!
 	verIOS := snap.VerificationForDesktop("ios", "")
-	if verIOS.DeviceID != "ios:CORE-IOS-16" || verIOS.ClientIP != "192.168.1.30" || !verIOS.LANOK || !verIOS.CATrusted || !verIOS.ProxyOK || !verIOS.ProxyHTTPSOK {
-		t.Errorf("expected iOS desktop verification all green, got %+v", verIOS)
+	if verIOS.DeviceID != "ios:CORE-IOS-16" || verIOS.ClientIP != "192.168.1.30" || !verIOS.SetupPageReached || !verIOS.SetupPageLive || !verIOS.LANOK || !verIOS.CATrusted || !verIOS.ProxyOK || !verIOS.ProxyHTTPSOK {
+		t.Errorf("expected iOS desktop verification all green with SetupPageLive=true, got %+v", verIOS)
+	}
+	// After 45s without a fresh ping, SetupPageLive MUST drop to false so desktop never shows a stale "live" badge when phone Wi-Fi turns off.
+	snapLater := reg.Snapshot(now.Add(45 * time.Second))
+	if vLater := snapLater.VerificationForDesktop("ios", ""); !vLater.SetupPageReached || vLater.SetupPageLive {
+		t.Errorf("expected SetupPageLive=false after 45s without ping, got %+v", vLater)
 	}
 	verAndroid := snap.VerificationForDesktop("android", "")
 	if verAndroid.LANOK || verAndroid.CATrusted || verAndroid.ProxyOK || verAndroid.DeviceID != "" {
@@ -766,8 +1030,8 @@ func TestPhysicalDeviceRegistryPlatformIsolationAndCorrelation(t *testing.T) {
 		t.Fatalf("expected 2 reconciled devices (iOS + Android), got %d", len(snapBoth.Devices))
 	}
 	verAndroidOn := snapBoth.VerificationForDesktop("android", "")
-	if verAndroidOn.DeviceID != "android:PIXEL8-SER" || !verAndroidOn.LANOK || verAndroidOn.CATrusted {
-		t.Errorf("expected Android USB device selected on android tab with LANOK=true, CATrusted=false, got %+v", verAndroidOn)
+	if verAndroidOn.DeviceID != "android:PIXEL8-SER" || !verAndroidOn.LANOK || verAndroidOn.SetupPageReached || verAndroidOn.CATrusted {
+		t.Errorf("expected Android USB device selected on android tab with LANOK=true, SetupPageReached=false, CATrusted=false, got %+v", verAndroidOn)
 	}
 	// Passing an iOS device_id while on Android platform must NOT return iOS verification.
 	verCrossPlat := snapBoth.VerificationForDesktop("android", "ios:CORE-IOS-16")

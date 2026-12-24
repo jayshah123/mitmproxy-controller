@@ -80,6 +80,7 @@ type iosDeviceMenu struct {
 	hostStatus    *systray.MenuItem
 	caStatus      *systray.MenuItem
 	trafficStatus *systray.MenuItem
+	openOnPhone   *systray.MenuItem
 	openSetup     *systray.MenuItem
 }
 
@@ -91,11 +92,12 @@ type androidPhysicalMenu struct {
 	enableUSBProxy *systray.MenuItem
 	disableProxy   *systray.MenuItem
 	pushCert       *systray.MenuItem
+	openOnPhone    *systray.MenuItem
 	openSetup      *systray.MenuItem
 }
 
 type physicalAction struct {
-	Kind     string // "toggle_lan", "copy_lan", "open_setup", "android_usb_proxy", "android_disable_proxy", "android_push_cert"
+	Kind     string // "toggle_lan", "copy_lan", "open_setup", "ios_open_on_phone", "android_open_on_phone", "android_usb_proxy", "android_disable_proxy", "android_push_cert"
 	Serial   string
 	Platform string // "ios" or "android"
 }
@@ -249,7 +251,20 @@ func onReady() {
 				disableAllActions()
 				msg := stopMitmproxy()
 				logDiagActionMessage("mitm", msg)
-				mStatus.SetTitle(msg)
+				if hasManagedAndroidUSBProxies() {
+					mStatus.SetTitle(msg + " — disabling Android USB proxy…")
+					go func() {
+						if cleaned := cleanupConnectedAndroidUSBProxies("mitmproxy_stopped"); cleaned > 0 {
+							physicalResultC <- physicalActionOutcome{
+								Kind:      "android_usb_cleanup",
+								Message:   fmt.Sprintf("Auto-disabled Android USB proxy (%d device(s))", cleaned),
+								Component: "android-physical",
+							}
+						}
+					}()
+				} else {
+					mStatus.SetTitle(msg)
+				}
 				updateStatus()
 
 			case <-mEnableProxy.ClickedCh:
@@ -968,10 +983,15 @@ func applyProfileSelection(profileID string) string {
 }
 
 func onExit() {
+	// Stop accepting new HTTP/tray mutations and drain any in-flight ADB ops BEFORE
+	// performing final controller-managed Android USB proxy cleanup.
+	androidShuttingDown.Store(true)
+	appMobileSetupServer.Stop()
 	stopMobileTelemetryPoller()
 	stopIOSDevicePoller()
 	stopAndroidPhysicalPoller()
-	appMobileSetupServer.Stop()
+	drainAndroidDeviceOps(4 * time.Second)
+	cleanupConnectedAndroidUSBProxies("app_exit")
 }
 
 func disableAllActions() {

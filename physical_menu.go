@@ -18,17 +18,28 @@ type physicalActionOutcome struct {
 }
 
 var (
-	physicalResultC     = make(chan physicalActionOutcome, 16)
-	mIOSEmptyNotice     *systray.MenuItem
-	mIOSOpenSetupQuick  *systray.MenuItem
-	mAndroidEmptyNotice *systray.MenuItem
-	mAndroidSetupQuick  *systray.MenuItem
+	physicalResultC      = make(chan physicalActionOutcome, 16)
+	pendingPhoneLaunches = map[string]bool{}
+	mIOSEmptyNotice      *systray.MenuItem
+	mIOSOpenSetupQuick   *systray.MenuItem
+	mAndroidEmptyNotice  *systray.MenuItem
+	mAndroidSetupQuick   *systray.MenuItem
 )
 
 func initPhysicalDevicesSubmenu() {
 	if mPhysical == nil {
 		return
 	}
+
+	defaultSetupPlatform := "ios"
+	if runtime.GOOS == "windows" {
+		defaultSetupPlatform = "android"
+	}
+	mOpenMobileSetup = mPhysical.AddSubMenuItem(
+		"Open Phone Setup Guide (QR & Verify)...",
+		"Open the local iPhone & Android setup guide with pre-flight Wi-Fi check, QR code, raw CA cert download, SHA-256 fingerprint, and live HTTPS verification",
+	)
+	wirePhysicalAction(physicalAction{Kind: "open_setup", Platform: defaultSetupPlatform}, mOpenMobileSetup)
 
 	lanAddr := formatLANProxyAddress(detectPrimaryLANIP())
 	mAllowLAN = mPhysical.AddSubMenuItemCheckbox(
@@ -43,16 +54,6 @@ func initPhysicalDevicesSubmenu() {
 		"Copy LAN proxy Server:Port to clipboard",
 	)
 	wirePhysicalAction(physicalAction{Kind: "copy_lan"}, mCopyLANAddr)
-
-	defaultSetupPlatform := "ios"
-	if runtime.GOOS == "windows" {
-		defaultSetupPlatform = "android"
-	}
-	mOpenMobileSetup = mPhysical.AddSubMenuItem(
-		"Open Phone Setup Guide (QR & Verify)...",
-		"Open the local iPhone & Android setup guide with QR code, raw CA cert download, SHA-256 fingerprint, and live HTTPS verification",
-	)
-	wirePhysicalAction(physicalAction{Kind: "open_setup", Platform: defaultSetupPlatform}, mOpenMobileSetup)
 
 	mActiveClientsHeader = mPhysical.AddSubMenuItem("Registered & Active Devices", "Live mobile devices registered via QR setup or observed in mitmweb /flows & /events")
 	mActiveClientsHeader.Disable()
@@ -151,7 +152,21 @@ func syncPhysicalDevicesSubmenu() {
 	} else if lanEnabled {
 		lanWord = "Pending"
 	}
+	hasActiveAndroidUSB := false
+	hasStaleAndroidUSB := false
+	for _, d := range androidDevices {
+		if d.IsUSBProxyConfigured() {
+			hasActiveAndroidUSB = true
+		} else if d.IsStaleUSBProxy() {
+			hasStaleAndroidUSB = true
+		}
+	}
+
 	switch {
+	case hasStaleAndroidUSB:
+		mPhysical.SetTitle("Physical Devices (⚠ Stale Android USB Proxy)")
+	case hasActiveAndroidUSB:
+		mPhysical.SetTitle("Physical Devices (⚡ Android USB Proxy On)")
 	case len(activeSummaries) > 0 && hasTLSWarning:
 		mPhysical.SetTitle(fmt.Sprintf("Physical Devices (%d active · ⚠)", len(activeSummaries)))
 	case len(activeSummaries) > 0:
@@ -261,6 +276,10 @@ func syncPhysicalDevicesSubmenu() {
 			menu.caStatus.Disable()
 			menu.trafficStatus = menu.root.AddSubMenuItem("", "Live registration, proxy & HTTPS trust status from DeviceRegistry")
 			menu.trafficStatus.Disable()
+			if runtime.GOOS == "darwin" {
+				menu.openOnPhone = menu.root.AddSubMenuItem("Open Setup on iPhone (Safari)", "Launch the local setup page directly in Safari on this iPhone via USB (iPhone still needs Wi-Fi on the same network)")
+				wirePhysicalAction(physicalAction{Kind: "ios_open_on_phone", Platform: "ios", Serial: d.Identifier}, menu.openOnPhone)
+			}
 			menu.openSetup = menu.root.AddSubMenuItem("Open iPhone Setup & Verify (QR)...", "Open QR onboarding and live HTTPS verification guide for this iPhone")
 			iosDeviceItems[d.Identifier] = menu
 			wirePhysicalAction(physicalAction{Kind: "open_setup", Platform: "ios", Serial: d.Identifier}, menu.openSetup)
@@ -315,17 +334,28 @@ func syncPhysicalDevicesSubmenu() {
 		case matchedIOS != nil:
 			menu.trafficStatus.SetTitle(fmt.Sprintf("Traffic: HTTP only (%s · %s)", matchedIOS.IP, formatRelativeAge(matchedIOS.LastSeen, now)))
 			menu.trafficStatus.SetTooltip("HTTP requests seen from " + matchedIOS.IP + "; open an HTTPS page or run Setup Verify to confirm CA trust.")
-		case iosVer.LANOK && iosVer.ClientIP != "":
-			menu.trafficStatus.SetTitle(fmt.Sprintf("Setup: ✓ Registered via QR (%s)", iosVer.ClientIP))
-			menu.trafficStatus.SetTooltip("Phone registered in Setup Guide from " + iosVer.ClientIP + ". Enable LAN mode & Wi-Fi proxy to route traffic.")
+		case iosVer.SetupPageReached && iosVer.ClientIP != "":
+			menu.trafficStatus.SetTitle(fmt.Sprintf("Setup: ✓ Setup page reached (%s)", iosVer.ClientIP))
+			menu.trafficStatus.SetTooltip("Phone reached Setup Guide from " + iosVer.ClientIP + ". Enable Wi-Fi proxy to route traffic.")
 		case !lanListening:
-			menu.trafficStatus.SetTitle("Traffic: ○ Enable LAN Mode to accept Wi-Fi proxy")
-			menu.trafficStatus.SetTooltip("Enable Allow LAN Devices so your iPhone can connect over Wi-Fi.")
+			menu.trafficStatus.SetTitle("Network: ○ Waiting for setup · Wi-Fi proxy off")
+			menu.trafficStatus.SetTooltip("Open Phone Setup Guide on Wi-Fi, then enable Allow LAN Devices so your iPhone can proxy traffic.")
 		default:
-			menu.trafficStatus.SetTitle("Traffic: ○ No traffic observed yet")
-			menu.trafficStatus.SetTooltip("iOS does not expose manual Wi-Fi proxy settings over USB. Open a webpage on iPhone or use Open iPhone Setup & Verify (QR).")
+			if d.Transport == "localNetwork" {
+				menu.trafficStatus.SetTitle("Network: 📶 Detected on local network · Waiting for setup")
+			} else {
+				menu.trafficStatus.SetTitle("Network: 🔌 USB connected · Wi-Fi unknown")
+			}
+			menu.trafficStatus.SetTooltip("iOS does not expose Wi-Fi status or manual proxy settings over USB. Connect iPhone to the same Wi-Fi and open Setup Guide.")
 		}
 		menu.trafficStatus.Disable()
+		if menu.openOnPhone != nil {
+			if lanIP != "" && !pendingPhoneLaunches["ios:"+d.Identifier] {
+				menu.openOnPhone.Enable()
+			} else {
+				menu.openOnPhone.Disable()
+			}
+		}
 		menu.openSetup.Enable()
 	}
 
@@ -376,11 +406,13 @@ func syncPhysicalDevicesSubmenu() {
 			)
 			menu.disableProxy = menu.root.AddSubMenuItem("Disable Device Proxy", "Clear global http_proxy (:0) and remove adb reverse tunnel")
 			menu.pushCert = menu.root.AddSubMenuItem("Push CA Cert to Downloads & Open Settings", "Push mitmproxy-ca-cert.crt to /sdcard/Download and open Android Security settings")
+			menu.openOnPhone = menu.root.AddSubMenuItem("Open Setup on Phone (Browser)", "Open the local setup page directly in this Android phone's browser via USB (phone needs Wi-Fi on the same network)")
 			menu.openSetup = menu.root.AddSubMenuItem("Open Android Setup & Verify (QR)...", "Open QR onboarding and live HTTPS verification guide for Android")
 			androidPhysItems[d.Serial] = menu
 			wirePhysicalAction(physicalAction{Kind: "android_usb_proxy", Serial: d.Serial, Platform: "android"}, menu.enableUSBProxy)
 			wirePhysicalAction(physicalAction{Kind: "android_disable_proxy", Serial: d.Serial, Platform: "android"}, menu.disableProxy)
 			wirePhysicalAction(physicalAction{Kind: "android_push_cert", Serial: d.Serial, Platform: "android"}, menu.pushCert)
+			wirePhysicalAction(physicalAction{Kind: "android_open_on_phone", Serial: d.Serial, Platform: "android"}, menu.openOnPhone)
 			wirePhysicalAction(physicalAction{Kind: "open_setup", Serial: d.Serial, Platform: "android"}, menu.openSetup)
 		} else {
 			menu.root.Show()
@@ -434,7 +466,17 @@ func syncPhysicalDevicesSubmenu() {
 			menu.enableUSBProxy.Disable()
 			menu.disableProxy.Disable()
 			menu.pushCert.Disable()
+			if menu.openOnPhone != nil {
+				menu.openOnPhone.Disable()
+			}
 		} else {
+			if menu.openOnPhone != nil {
+				if lanIP != "" && !pendingPhoneLaunches["android:"+d.Serial] {
+					menu.openOnPhone.Enable()
+				} else {
+					menu.openOnPhone.Disable()
+				}
+			}
 			if d.IsUSBProxyConfigured() {
 				menu.enableUSBProxy.SetTitle(fmt.Sprintf("USB Proxy ✓ Active (%s:%s)", proxyHost, proxyPort))
 				menu.enableUSBProxy.Disable()
@@ -513,13 +555,25 @@ func formatManagedDeviceTraySummary(dev ManagedDevice, now time.Time) trayDevice
 	}
 	if dev.Verification.CATrusted {
 		return trayDeviceSummary{
-			title:   fmt.Sprintf("● %s · QR ✓ · CA ✓ · Proxy ○", label),
-			tooltip: "Device registered via QR and passed cryptographic HTTPS CA probe; awaiting proxied traffic.",
+			title:   fmt.Sprintf("● %s · CA ✓ · Proxy ○", label),
+			tooltip: "Device passed cryptographic HTTPS CA probe; awaiting proxied traffic.",
+		}
+	}
+	if dev.Verification.SetupPageReached {
+		return trayDeviceSummary{
+			title:   fmt.Sprintf("● %s · Setup page reached ✓", label),
+			tooltip: "Device opened Setup Guide over Wi-Fi; awaiting CA trust & proxy setup.",
+		}
+	}
+	if dev.Android != nil && dev.Android.IsUSBProxyConfigured() {
+		return trayDeviceSummary{
+			title:   fmt.Sprintf("● %s · USB proxy configured ✓", label),
+			tooltip: "Android USB reverse proxy is active; awaiting proxied traffic.",
 		}
 	}
 	return trayDeviceSummary{
-		title:   fmt.Sprintf("● %s · QR Registered ✓", label),
-		tooltip: "Device opened Setup Guide over Wi-Fi; awaiting CA trust & proxy setup.",
+		title:   fmt.Sprintf("● %s · Connected", label),
+		tooltip: "Device detected; open Setup Guide to verify CA trust and proxy routing.",
 	}
 }
 
@@ -579,6 +633,58 @@ func handlePhysicalDeviceAction(act physicalAction) {
 		logDiagInfo("mobile", "opened phone setup guide (platform=%s, device=%s)", act.Platform, devID)
 		setTransientStatus("Opened Phone Setup Guide in browser")
 
+	case "ios_open_on_phone":
+		launchKey := "ios:" + act.Serial
+		if pendingPhoneLaunches[launchKey] {
+			return
+		}
+		if err := appMobileSetupServer.EnsureStarted(); err != nil {
+			logDiagError("ios", "failed to start mobile setup server for iPhone launch: %v", err)
+			setTransientStatus("Failed to start setup server: " + err.Error())
+			return
+		}
+		lanIP := detectPrimaryLANIP()
+		setupURL := appMobileSetupServer.MobileURL(lanIP, "ios")
+		if setupURL == "" {
+			setTransientStatus("No active LAN IP detected — connect to Wi-Fi/Ethernet first")
+			return
+		}
+		pendingPhoneLaunches[launchKey] = true
+		if menu, ok := iosDeviceItems[act.Serial]; ok && menu.openOnPhone != nil {
+			menu.openOnPhone.Disable()
+		}
+		setTransientStatus("Opening setup page in Safari on iPhone…")
+		go func(id, targetURL string) {
+			msg, err := openSetupURLOnIOSDevice(id, targetURL)
+			physicalResultC <- physicalActionOutcome{Kind: act.Kind, Serial: id, Message: msg, Err: err, Component: "ios"}
+		}(act.Serial, setupURL)
+
+	case "android_open_on_phone":
+		launchKey := "android:" + act.Serial
+		if pendingPhoneLaunches[launchKey] {
+			return
+		}
+		if err := appMobileSetupServer.EnsureStarted(); err != nil {
+			logDiagError("android-physical", "failed to start mobile setup server for Android launch: %v", err)
+			setTransientStatus("Failed to start setup server: " + err.Error())
+			return
+		}
+		lanIP := detectPrimaryLANIP()
+		setupURL := appMobileSetupServer.MobileURL(lanIP, "android")
+		if setupURL == "" {
+			setTransientStatus("No active LAN IP detected — connect to Wi-Fi/Ethernet first")
+			return
+		}
+		pendingPhoneLaunches[launchKey] = true
+		if menu, ok := androidPhysItems[act.Serial]; ok && menu.openOnPhone != nil {
+			menu.openOnPhone.Disable()
+		}
+		setTransientStatus("Opening setup page in browser on Android…")
+		go func(serial, targetURL string) {
+			msg, err := openSetupURLOnAndroidDevice(serial, targetURL)
+			physicalResultC <- physicalActionOutcome{Kind: act.Kind, Serial: serial, Message: msg, Err: err, Component: "android-physical"}
+		}(act.Serial, setupURL)
+
 	case "android_usb_proxy":
 		disableAllActions()
 		setTransientStatus("Enabling Android USB proxy…")
@@ -606,16 +712,21 @@ func handlePhysicalDeviceAction(act physicalAction) {
 }
 
 func applyPhysicalActionOutcome(out physicalActionOutcome) {
+	if out.Kind == "ios_open_on_phone" && out.Serial != "" {
+		delete(pendingPhoneLaunches, "ios:"+out.Serial)
+	} else if out.Kind == "android_open_on_phone" && out.Serial != "" {
+		delete(pendingPhoneLaunches, "android:"+out.Serial)
+	}
 	if out.Err != nil {
 		errMsg := out.Err.Error()
-		if out.Serial != "" {
+		if out.Serial != "" && out.Component == "android-physical" {
 			androidPhysLastError[out.Serial] = errMsg
 		}
 		logDiagError(out.Component, "action=%s serial=%s failed: %s", out.Kind, out.Serial, errMsg)
 		setTransientStatus("Error: " + errMsg)
 		return
 	}
-	if out.Serial != "" {
+	if out.Serial != "" && out.Component == "android-physical" {
 		delete(androidPhysLastError, out.Serial)
 	}
 	logDiagInfo(out.Component, "action=%s serial=%s: %s", out.Kind, out.Serial, out.Message)

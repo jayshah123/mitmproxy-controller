@@ -178,3 +178,43 @@ func queryIOSDeviceMitmCAProfile(ctx context.Context, deviceID string) (bool, st
 	}
 	return parseDevicectlProfilesJSON(out)
 }
+
+func isKnownConnectedPhysicalIOS(deviceID string) (PhysicalIOSDevice, bool) {
+	if deviceID == "" || strings.HasPrefix(deviceID, "-") {
+		return PhysicalIOSDevice{}, false
+	}
+	devs, _, _ := appDeviceRegistry.GetIOSDevices()
+	for _, d := range devs {
+		if d.Identifier == deviceID && d.Connected {
+			return d, true
+		}
+	}
+	return PhysicalIOSDevice{}, false
+}
+
+// openSetupURLOnIOSDevice asks MobileSafari on a paired physical iPhone/iPad to open
+// our local setup URL via CoreDevice (xcrun devicectl device process launch --payload-url).
+func openSetupURLOnIOSDevice(deviceID, setupURL string) (string, error) {
+	dev, ok := isKnownConnectedPhysicalIOS(deviceID)
+	if !ok {
+		return "", fmt.Errorf("iOS device %q is not connected", deviceID)
+	}
+	if !isSafeLocalSetupURL(setupURL) {
+		return "", fmt.Errorf("invalid local setup URL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	out, err := runDevicectlJSON(ctx, "device", "process", "launch",
+		"--device="+deviceID,
+		"--payload-url="+setupURL,
+		"com.apple.mobilesafari",
+	)
+	if err != nil {
+		return "", fmt.Errorf("failed to open Safari on %s (unlock iPhone and try again): %v", dev.Name, err)
+	}
+	if strings.Contains(string(out), `"outcome"`) && !strings.Contains(string(out), `"success"`) {
+		return "", fmt.Errorf("iPhone %s rejected Safari launch (unlock iPhone and try again)", dev.Name)
+	}
+	return fmt.Sprintf("Opened setup page in Safari on %s — confirm iPhone Wi-Fi is on the same network", dev.Name), nil
+}
