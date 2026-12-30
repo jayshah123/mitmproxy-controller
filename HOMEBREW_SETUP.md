@@ -120,13 +120,16 @@ git push origin v0.1.0
 
 The release pipeline:
 1. `ci.yml` builds binaries for macOS ARM64 and Windows
-2. `ci.yml` creates a GitHub Release with artifacts
-3. `publish-packages.yml` **automatically updates** `Formula/mitmproxy-controller.rb` in the tap repo:
-   - Updates `version` to match the tag
-   - Updates `url` to point to new release artifact
-   - Updates `sha256` checksum
+2. `ci.yml` creates a GitHub Release with artifacts (`prerelease: true` for hyphenated tags like `-rc.1`)
+3. `publish-packages.yml` updates the Homebrew tap formula in `jayshah123/homebrew-tap`:
+   - Stable tags (`vX.Y.Z`, no `-` suffix) → `Formula/mitmproxy-controller.rb`
+   - Release candidate tags (`vX.Y.Z-rc.N`) → `Formula/mitmproxy-controller-rc.rb`
+   - Updates `version`, `url`, and `sha256` checksum
 
-Note: Homebrew publishing runs only for stable tags (no `-beta` / `-rc` suffix).
+> **Note:** Because GitHub Releases created by `ci.yml` with the default `GITHUB_TOKEN` do not trigger downstream `on: release` workflows automatically, trigger `publish-packages.yml` via `workflow_dispatch` after the release is published:
+> ```bash
+> gh workflow run publish-packages.yml -f release_tag=v0.6.1
+> ```
 
 ---
 

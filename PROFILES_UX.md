@@ -25,7 +25,7 @@ Profiles are stored in the app config directory (not in repo by default):
 Notes:
 
 1. One profile file per service (`.yaml` or `.yml`).
-2. `state.json` stores `selected_profile_id`.
+2. `state.json` stores `selected_profile_id` and `allow_lan`.
 3. The app auto-creates `profiles/default.yaml` on first run.
 
 ## Recommended Folder Layout
@@ -100,18 +100,17 @@ So profile overlays provided through CLI are authoritative when keys overlap.
 
 ## Compatibility Warnings
 
-This app's proxy/web actions assume:
+This app's defaults and compatibility rules are:
 
-1. `listen_host=127.0.0.1`
-2. `listen_port=8899`
-3. `web_host=127.0.0.1`
-4. `web_port=8898`
-5. `web_password=mitmcontroller`
+1. System proxy toggles assume `listen_port=8899` and `listen_host` set to `127.0.0.1`, `0.0.0.0`, `::`, or empty/default.
+2. `mitmweb` defaults to `web_host=127.0.0.1`, `web_port=8898`, and a random per-launch `web_password`.
+3. Custom `web_host`, valid `web_port` (`1..65535`), and custom `web_password` overrides in profiles **are supported** by **View Flows (Web UI)** and **Clear Flows** (wildcard hosts `0.0.0.0` / `::` map to `127.0.0.1` for local browser opening).
 
-If active profile overrides these, the controller shows warnings and disables incompatible actions:
+Warning and gating behavior:
 
-1. Proxy toggles disabled for listen host/port mismatch.
-2. Web UI action disabled for web host/port/password mismatch.
+1. Proxy toggles are disabled if `listen_host`, `listen_port`, or `mode` overrides conflict with controller proxy assumptions.
+2. A non-loopback `web_host` override logs an informational security warning (`web_host override exposes mitmweb beyond localhost`) while keeping Web UI actions enabled.
+3. Only an invalid `web_port` override (non-numeric or outside `1..65535`) disables Web UI actions.
 
 ## Example Profiles
 

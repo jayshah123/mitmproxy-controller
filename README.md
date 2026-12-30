@@ -4,20 +4,24 @@ A cross-platform **system tray** app for controlling [mitmproxy](https://mitmpro
 
 ## UI
 
-### macOS
-![macOS Service Profiles UI](assets/macos-ui-profiles.png)
+### macOS Tray Menu
+![macOS Status Menu UI](assets/macos-ui-profiles.png)
 
-*Windows UI coming soon.*
+### Web Flows UI (mitmweb)
+![Web Flows UI](assets/web-flows-ui.png)
+
+### Phone Setup Guide (QR & Live Verification)
+![Phone Setup Guide](assets/phone-setup-guide.png)
+
+*Windows tray screenshot coming soon.*
 
 ## Features
 
 - **Start/Stop mitmproxy** - Launch or kill the mitmproxy process (uses mitmweb if available, falls back to mitmdump)
 - **Enable/Disable System Proxy** - Configure system proxy to route traffic through mitmproxy (127.0.0.1:8899)
 - **Service Profiles** - Select per-service addon/option overlays from tray (with restart-on-switch)
-- **View Flows (Web UI)** - Open mitmweb interface in browser (port 8898) when mitmweb is running
+- **View Flows (Web UI)** - Open the authenticated `mitmweb` Web UI in your default browser (supports custom profile `web_host`/`web_port`/`web_password` overrides and detects running external `mitmweb` instances)
 - **Clear Flows** - Clear `mitmweb`'s live flow list in-place (`POST /clear`, like Chrome DevTools' Clear button) without restarting the proxy or losing the raw `.mitm` log on disk
-- **Export Flows as HAR** - One-click HAR export to `~/Downloads/mitmproxy-YYYYMMDD-HHMMSS.har` (exports only post-clear live flows via `mitmweb`'s `/flows/dump` while running, or converts the latest `.mitm` capture when stopped) and reveals the `.har` in Finder / File Explorer
-- **Export Past Capture as HAR** - Submenu listing up to 10 recent full-session `.mitm` captures in `logs/` to convert any older or pre-clear session to `.har`, plus quick access to the Downloads folder
 - **Reveal Flow Logs Folder** - Open the logs directory containing captured flow files (`.mitm`)
 - **Open Diagnostics Log** - Open `diagnostics.log` in your default log viewer/editor (creates it if missing)
 - **Reveal Diagnostics Log** - Highlight `diagnostics.log` in Finder / File Explorer alongside `diagnostics.log.1`, `profiles/`, `logs/`, and `state.json`
@@ -97,7 +101,7 @@ go build -o mitmproxy-controller
 go test ./...
 ```
 
-Unit tests cover pure-logic helpers: certificate `subject_hash_old` derivation, `adb devices` discovery parsing, emulator build capability/state parsing, CA install script generation, menu text formatting, diagnostics log rotation/deduplication, and HAR session discovery/formatting/mocked `mitmweb` auth. Live E2E tests (`TestE2EMitmwebClearAndHarExport`) also exercise the real `mitmweb` and `mitmdump` binaries end-to-end when installed on `PATH` (proxy capture, live HAR export, `POST /clear`, post-clear HAR filtering, live→disk fallback, graceful stop, past capture conversion, and `diagnostics.log` entries). Platform-specific shell-outs (`networksetup`, `security`, `certutil`, `simctl`, `adb`, `osascript`) are exercised manually.
+Unit tests cover pure-logic helpers: certificate `subject_hash_old` derivation, `adb devices` discovery parsing, emulator build capability/state parsing, CA install script generation, menu text formatting, diagnostics log rotation/deduplication, `mitmweb` URL/config resolution, external `mitmweb` process detection, and mocked `mitmweb` auth/`POST /clear`. Live E2E tests (`TestE2EMitmwebWebUIAndClearFlows`, `TestE2EMitmwebLiveTelemetryAndLANLoopbackCompat`) also exercise the real `mitmweb` binary end-to-end when installed (authenticated browser URL, proxy capture, `/flows` telemetry, `POST /clear`, and `diagnostics.log` entries). Platform-specific shell-outs (`networksetup`, `security`, `certutil`, `simctl`, `adb`, `osascript`) are exercised manually.
 
 ## Run
 
@@ -129,26 +133,43 @@ Detailed UX, schema, and examples: [PROFILES_UX.md](PROFILES_UX.md)
 
 ```
 mitmproxy-controller/
-├── main.go              # Shared systray UI and menu handling
-├── mitm.go              # Shared mitmproxy process control + logging
-├── mitm_darwin.go       # macOS-specific process utilities
-├── mitm_windows.go      # Windows-specific process utilities
-├── proxy_darwin.go      # macOS proxy config (networksetup)
-├── proxy_windows.go     # Windows proxy config (registry)
-├── cert_darwin.go       # macOS CA certificate installation (Keychain)
-├── cert_windows.go      # Windows CA certificate installation (certutil)
-├── simulator_darwin.go  # macOS booted simulator CA certificate installation
-├── simulator_windows.go # Windows no-op simulator compatibility stubs
-├── emulator.go          # Cross-platform Android emulator support (adb lookup, cert install, proxy toggle, reboot)
-├── emulator_test.go     # Unit tests for subject_hash_old and display formatting
-├── diagnostics.go       # Thread-safe rotating diagnostics.log writer (warnings, errors, action history)
-├── diagnostics_test.go  # Unit tests for diagnostics logger rotation and deduplication
-├── har.go               # mitmweb Clear Flows client + snapshot-safe HAR export pipeline
-├── har_test.go          # Unit + live E2E tests for Clear Flows, HAR export, and diagnostics logging
-├── open_darwin.go       # macOS URL/file opening utilities
-├── open_windows.go      # Windows URL/file opening utilities
-├── go.mod               # Go module definition
-├── go.sum               # Go dependencies lock
+├── main.go                # Shared systray UI and menu handling
+├── mitm.go                # Shared mitmproxy process control, random web password, LAN loopback guard addon + log management
+├── mitm_darwin.go         # macOS process utilities (ps exact binary matching, graceful SIGINT)
+├── mitm_darwin_test.go    # macOS unit tests for external mitmproxy/mitmweb process matching
+├── mitm_windows.go        # Windows process utilities (GetExitCodeProcess, CTRL_BREAK, tasklist/taskkill)
+├── proxy_darwin.go        # macOS proxy config (networksetup)
+├── proxy_windows.go       # Windows proxy config (registry + WinINet)
+├── cert_darwin.go         # macOS CA cert install (Keychain + security CLI)
+├── cert_windows.go        # Windows CA cert install (certutil)
+├── simulator_darwin.go    # macOS booted iOS simulator CA install (simctl keychain)
+├── simulator_windows.go   # No-op simulator stubs on Windows
+├── emulator.go            # Cross-platform Android emulator support (adb-based)
+├── emulator_test.go       # Unit tests for subject_hash_old and display formatting
+├── android_physical.go    # Cross-platform physical Android device support (adb reverse USB proxy, CA push)
+├── ios_device.go          # Physical iOS/iPadOS devicectl JSON parsers & device models
+├── ios_device_darwin.go   # macOS async xcrun devicectl poller & CA profile checks
+├── ios_device_windows.go  # Windows no-op devicectl stubs
+├── device_registry.go     # Unified thread-safe PhysicalDeviceRegistry (per-device reconciliation & verification)
+├── mobile_lan.go          # LAN IP detection & streaming mitmweb /flows + /events live telemetry
+├── mobile_qr.go           # Pure-Go ISO/IEC 18004 QR code SVG generator (EC Level M, V1-V6)
+├── mobile_tls_probe.go    # Ephemeral in-memory CA-signed leaf cert for live HTTPS CA-trust verification
+├── mobile_setup_server.go # Embedded HTTP/HTTPS Phone Setup Guide & live verification portal
+├── physical_menu.go       # Unified Physical Devices systray submenu & async action handlers
+├── mobile_devices_test.go # Unit + live E2E + simulator/emulator regression tests
+├── clipboard_darwin.go    # macOS clipboard helper
+├── clipboard_windows.go   # Windows clipboard helper
+├── cmd_hide_darwin.go     # macOS no-op console-hiding stub
+├── cmd_hide_windows.go    # Windows helper to hide console windows for background CLI calls
+├── diagnostics.go         # Rotating diagnostics.log writer for warnings, errors, and action history
+├── diagnostics_test.go    # Unit tests for diagnostics logger rotation and deduplication
+├── profiles.go            # Service profile YAML discovery, state.json persistence & compatibility checks
+├── mitmweb_client.go      # mitmweb auth & Clear Flows HTTP client
+├── mitmweb_client_test.go # Unit + live E2E tests for Web UI config, auth, and Clear Flows
+├── open_darwin.go         # macOS URL/file opening utilities (open command)
+├── open_windows.go        # Windows URL/file opening utilities (rundll32/explorer)
+├── go.mod                 # Go module definition
+├── go.sum                 # Go dependencies lock
 └── README.md
 ```
 
@@ -254,15 +275,12 @@ The **Physical Devices** submenu provides a consistent, guided setup and live ve
 | "CA Certificate ✓ Trusted" | Fully trusted | Disabled (complete) |
 | "Remove CA Certificate" | Installed or trusted | Click to remove |
 
-## Clear Flows & HAR Export
+## Web Flows UI & Clear Flows
 
-`mitmproxy-controller` supports a Chrome DevTools–style **Clear → Reproduce → Export HAR** loop directly from the tray (requires mitmproxy 10.1+):
+`mitmproxy-controller` puts `mitmweb`'s live Web Flows UI front and center:
 
-- **Clear Flows** — sends an authenticated `POST /clear` to `mitmweb` (`127.0.0.1:8898`), clearing `mitmweb`'s live flow table immediately without restarting the proxy or dropping connections. Your raw `-w` `.mitm` capture file in `logs/` remains untouched.
-- **Export Flows as HAR** — runs asynchronously (never freezes the tray), saves `mitmproxy-YYYYMMDD-HHMMSS.har` to `~/Downloads` (with automatic `-2`, `-3` collision suffixing), and highlights the file in Finder / File Explorer:
-  - **While `mitmweb` is running (default Web UI):** downloads the live view via `GET /flows/dump` (respecting **Clear Flows** and deleted flows) and converts it with `mitmdump --no-server -r <tmp.mitm> --set hardump=<out.har>`. If `mitmweb`'s HTTP endpoint ever fails, logs a warning to `diagnostics.log` and falls back to the saved `.mitm` file on disk.
-  - **When stopped or running `mitmdump`:** label updates to **Export Latest Capture as HAR (`<size>`)** and converts the latest non-empty `.mitm` session in `logs/`.
-- **Export Past Capture as HAR ▸** — lists up to 10 recent `.mitm` sessions in `logs/` with human-readable timestamps and sizes so you can always recover pre-clear traffic or older sessions, plus **Open Downloads Folder**.
+- **View Flows (Web UI)** — opens the authenticated `mitmweb` browser UI immediately (via `open` on macOS and `rundll32` on Windows), automatically using the active profile's `web_host`/`web_port`/`web_password` overrides and detecting running external `mitmweb` instances (e.g., if the tray app restarts while `mitmweb` is still running). Wildcard hosts (`0.0.0.0` / `::`) are automatically mapped to `127.0.0.1` for local browser opening, and failures are reported both in the status row and `diagnostics.log`.
+- **Clear Flows** — sends an authenticated `POST /clear` to `mitmweb`, clearing `mitmweb`'s live flow table immediately without restarting the proxy or dropping connections. Your raw `-w` `.mitm` capture file in `logs/` remains untouched.
 
 ## Diagnostics Log
 
@@ -278,10 +296,10 @@ The **Physical Devices** submenu provides a consistent, guided setup and live ve
 
 ### Format, rotation, and what gets logged
 
-- **Line format**: `RFC3339 [LEVEL] [component] message` (levels: `INFO`, `WARN`, `ERROR`; components: `app`, `mitm`, `proxy`, `profiles`, `cert`, `simulator`, `emulator`, `har`).
+- **Line format**: `RFC3339 [LEVEL] [component] message` (levels: `INFO`, `WARN`, `ERROR`; components: `app`, `mitm`, `proxy`, `profiles`, `cert`, `simulator`, `emulator`, `webui`, `mobile`).
 - **Auto-rotation**: Rotates to `diagnostics.log.1` when the file reaches **2 MiB**.
-- **Deduplication**: Repeated warnings observed during the 5-second background poll (such as a non-rootable Play Store AVD, connected physical devices, missing `adb`, missing `mitmdump`, or profile load warnings) are logged once per state change instead of spamming the log.
-- **Recorded events**: App startup/exit, mitmproxy start/stop, system proxy toggle, profile load/active warnings and switches, `Clear Flows` & HAR export outcomes (live, fallback, latest, and past captures), host CA cert install/trust/remove, iOS simulator listing/install outcomes, Android emulator capability warnings, physical device notices, and emulator CA/proxy/reboot outcomes.
+- **Deduplication**: Repeated warnings observed during the 5-second background poll (such as a non-rootable Play Store AVD, connected physical devices, missing `adb`, or profile load warnings) are logged once per state change instead of spamming the log.
+- **Recorded events**: App startup/exit, mitmproxy start/stop, system proxy toggle, profile load/active warnings and switches, **View Flows (Web UI)** & **Clear Flows** outcomes, host CA cert install/trust/remove, iOS simulator listing/install outcomes, Android emulator capability warnings, physical device notices, and emulator CA/proxy/reboot outcomes.
 
 ## Notes
 

@@ -41,8 +41,9 @@ Cross-platform system tray app for controlling mitmproxy and system proxy settin
 ├── cmd_hide_darwin.go / cmd_hide_windows.go   # Hide console windows for background CLI calls on Windows
 ├── diagnostics.go      # Rotating diagnostics.log writer for warnings, errors, and action history
 ├── diagnostics_test.go # Unit tests for diagnostics logger
-├── har.go              # mitmweb Clear Flows client + snapshot-safe HAR export pipeline
-├── har_test.go         # Unit + live E2E tests for Clear Flows, HAR export, and diagnostics logging
+├── profiles.go         # Service profile YAML discovery, state.json persistence & compatibility checks
+├── mitmweb_client.go      # mitmweb auth & Clear Flows HTTP client
+├── mitmweb_client_test.go # Unit + live E2E tests for Web UI config, auth, and Clear Flows
 ├── open_darwin.go      # macOS URL/file opening (open command)
 ├── open_windows.go     # Windows URL/file opening (rundll32/explorer)
 ├── go.mod              # Go module definition
@@ -69,15 +70,17 @@ go mod tidy
 ## Key Files
 
 - `main.go` - Shared UI logic:
-  - `onReady()` - Sets up systray menu items
+  - `onReady()` - Sets up systray menu items and wires top-level clicks through a buffered channel (`topMenuActionC`) so ticks/blocking main-thread updates never drop clicks
+  - `applyMenuState()` - Caches title/tooltip/enabled state for Web UI items to avoid redundant synchronous main-thread dispatches on macOS
   - `startMitmproxy()` / `stopMitmproxy()` - Process control wrappers
   - `enableProxy()` / `disableProxy()` - System proxy wrappers
   - `updateStatus()` - Updates tray icon and status text
 
 - `mitm.go` - Shared process control:
-  - `startMitm()` / `stopMitm()` - Start/stop mitmweb/mitmdump process
+  - `startMitm()` / `stopMitm()` - Start/stop mitmweb/mitmdump process (with standard Homebrew/Windows binary path fallbacks)
+  - `mitmWebConfig` / `getActiveWebConfig()` - Tracks active managed or externally detected `mitmweb` host/port/password config
   - `isMitmproxyRunning()` - Check if mitmproxy is running
-  - `isWebUIAvailable()` / `getWebUIURL()` - Web UI availability and URL
+  - `isWebUIAvailable()` / `getWebUIURL()` / `getWebUIBaseURL()` - Web UI availability, authenticated browser URL, and token-redacted base URL
   - `getLogsDirectory()` / `getCurrentLogPath()` - Log file management
   - Constants: `proxyHost` (127.0.0.1), `proxyPort` (8899), `webUIPort` (8898)
 
@@ -101,11 +104,11 @@ go mod tidy
   - Auto-rotates to `diagnostics.log.1` at 2 MiB; `logDiagOnce()` / `clearDiagOnce()` prevent 5-second poll loops from spamming repeated warnings
   - Accessible directly from the tray via **Open Diagnostics Log** and **Reveal Diagnostics Log**
 
-- `har.go` - Clear Flows & HAR Export:
-  - `mitmwebClient` (`ClearFlows` via `POST /clear`, `DumpFlows` via `GET /flows/dump`) using stdlib `net/http` + `cookiejar`, authenticating via `/?token=<webPassword>` and supplying double-submit `_xsrf` cookie + `X-XSRFToken` + `Origin`/`Sec-Fetch-Site: same-origin`
-  - `exportCurrentFlowsWithClient()` / `exportPastCaptureToHar()` — snapshot-safe, atomic-rename HAR conversion via `mitmdump --no-server -r <snapshot.mitm> --set hardump=<out.har.tmp>` into `~/Downloads` (fallback to `logsDir`), with automatic live→disk fallback on `mitmweb` HTTP errors and full `[har]` diagnostics logging
-  - `listCaptureSessions()` / `formatCaptureSessionLabel()` — discovers last 10 `.mitm` sessions for the fixed-slot **Export Past Capture as HAR** submenu in `main.go`
+- `mitmweb_client.go` - `mitmweb` HTTP Auth & Clear Flows:
+  - `mitmwebClient` (`authenticatedSession` + `ClearFlows` via `POST /clear`) using stdlib `net/http` + `cookiejar`, authenticating via `/?token=<password>` (omitted when passwordless) and supplying double-submit `_xsrf` cookie + `X-XSRFToken` + `Origin`/`Sec-Fetch-Site: same-origin`
+  - `clearLiveFlowsWithClient()` — logs `[webui]` actions to `diagnostics.log`
   - `terminateProcessGracefully()` in `mitm_darwin.go` sends `SIGINT` (2s grace) before `SIGKILL` so `-w` flushes cleanly on stop
+  - `detectExternalMitmweb()` in `mitm_darwin.go` / `mitm_windows.go` detects running external `mitmweb` processes (preferring port `8898`) so **View Flows (Web UI)** remains usable even after restarting the controller
 
 - `emulator.go` - Cross-platform Android emulator support (runs on macOS and Windows; `adb` does the cross-platform work):
   - `discoverAdbTargets()` / `listBootedEmulators()` - Parses `adb devices -l` into online emulators, offline/booting emulators, and unsupported physical devices (so the menu surfaces clear limitation notices)

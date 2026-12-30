@@ -108,6 +108,19 @@ func killExistingMitmproxy() bool {
 	return killed
 }
 
+func detectExternalMitmweb() (mitmWebConfig, bool) {
+	listCmd := exec.Command("tasklist", "/FI", "IMAGENAME eq mitmweb.exe", "/FO", "CSV", "/NH")
+	hideCmdWindow(listCmd)
+	out, err := listCmd.Output()
+	if err != nil {
+		return mitmWebConfig{}, false
+	}
+	if strings.Contains(strings.ToLower(string(out)), "mitmweb.exe") {
+		return mitmWebConfig{Host: proxyHost, Port: webUIPort, Password: ""}, true
+	}
+	return mitmWebConfig{}, false
+}
+
 func checkExistingMitmproxy() bool {
 	processes := []string{"mitmdump.exe", "mitmproxy.exe", "mitmweb.exe"}
 

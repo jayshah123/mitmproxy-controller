@@ -1115,7 +1115,7 @@ func (s *mobileSetupServer) handleStatusJSON(w http.ResponseWriter, r *http.Requ
 }
 
 // enableLANModeAndRestartIfNeeded atomically enables LAN listening and restarts ONLY a
-// controller-managed mitmproxy child (never killing unmanaged external mitmproxy/HAR runs).
+// controller-managed mitmproxy child (never killing unmanaged external mitmproxy runs).
 func enableLANModeAndRestartIfNeeded() (string, error) {
 	return transitionLANMode(true, true)
 }
@@ -1138,7 +1138,7 @@ func transitionLANMode(enable bool, autoStartIfStopped bool) (string, error) {
 	}
 
 	// Only restart a process owned by this controller; never kill unmanaged external
-	// mitmproxy sessions or in-progress `mitmdump --no-server` HAR conversions.
+	// mitmproxy sessions.
 	if hasManagedMitmProcess() {
 		if enable && isMitmListeningOnLAN() {
 			return "LAN mode is already enabled (" + formatLANProxyAddress(detectPrimaryLANIP()) + ")", nil

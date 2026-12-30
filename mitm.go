@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +30,95 @@ const (
 	mitmStderrTailSize = 8192
 )
 
+type mitmWebConfig struct {
+	Host     string
+	Port     string
+	Password string
+}
+
+func effectiveWebConfigForProfile(profile ServiceProfile) mitmWebConfig {
+	host := profileOptionOrDefault(profile.SetOptions, "web_host", proxyHost)
+	if host == "" {
+		host = proxyHost
+	}
+	port := profileOptionOrDefault(profile.SetOptions, "web_port", webUIPort)
+	if port == "" {
+		port = webUIPort
+	}
+	pass := profileOptionOrDefault(profile.SetOptions, "web_password", getMitmWebPassword())
+	return mitmWebConfig{Host: host, Port: port, Password: pass}
+}
+
+func (cfg mitmWebConfig) browserHost() string {
+	h := strings.TrimSpace(strings.Trim(cfg.Host, "[]"))
+	switch h {
+	case "", "0.0.0.0", "::":
+		return proxyHost
+	default:
+		return h
+	}
+}
+
+func (cfg mitmWebConfig) baseURL() string {
+	host := cfg.browserHost()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := strings.TrimSpace(cfg.Port)
+	if port == "" {
+		port = webUIPort
+	}
+	return fmt.Sprintf("http://%s:%s", host, port)
+}
+
+func (cfg mitmWebConfig) authenticatedURL() string {
+	base := cfg.baseURL()
+	if cfg.Password == "" {
+		return base + "/"
+	}
+	return fmt.Sprintf("%s/?token=%s", base, url.QueryEscape(cfg.Password))
+}
+
+func findMitmBinary(name string) string {
+	if path, err := exec.LookPath(name); err == nil {
+		return path
+	}
+
+	var candidates []string
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = append(candidates,
+			filepath.Join("/opt/homebrew/bin", name),
+			filepath.Join("/usr/local/bin", name),
+			filepath.Join("/Library/Frameworks/Python.framework/Versions/Current/bin", name),
+		)
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", name))
+		}
+	case "windows":
+		exeName := name
+		if !strings.HasSuffix(strings.ToLower(exeName), ".exe") {
+			exeName += ".exe"
+		}
+		for _, envVar := range []string{"LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"} {
+			if base := strings.TrimSpace(os.Getenv(envVar)); base != "" {
+				if envVar == "LOCALAPPDATA" {
+					candidates = append(candidates, filepath.Join(base, "Programs", "mitmproxy", "bin", exeName))
+				} else {
+					candidates = append(candidates, filepath.Join(base, "mitmproxy", "bin", exeName))
+				}
+			}
+		}
+	}
+
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
 var (
 	mitmOpMu         sync.Mutex
 	mitmMu           sync.RWMutex
@@ -36,6 +127,7 @@ var (
 	currentLogPath   string
 	logsDir          string
 	usingMitmweb     bool
+	activeWebConfig  mitmWebConfig
 	mitmListeningLAN bool
 
 	webPasswordOnce sync.Once
@@ -179,6 +271,8 @@ func startMitmLocked() string {
 		}
 		mitmProcess = nil
 		mitmCmd = nil
+		usingMitmweb = false
+		activeWebConfig = mitmWebConfig{}
 		mitmListeningLAN = false
 	}
 	mitmMu.Unlock()
@@ -194,21 +288,26 @@ func startMitmLocked() string {
 	var (
 		cmd    *exec.Cmd
 		useWeb bool
+		webCfg mitmWebConfig
 	)
-	if _, err := exec.LookPath("mitmweb"); err == nil {
+	if mitmwebBin := findMitmBinary("mitmweb"); mitmwebBin != "" {
+		webCfg = effectiveWebConfigForProfile(activeProfile)
 		args, buildErr := buildMitmArgs(true, logPath, activeProfile)
 		if buildErr != nil {
 			return fmt.Sprintf("Failed to build mitmweb command: %v", buildErr)
 		}
-		cmd = exec.Command("mitmweb", args...)
+		cmd = exec.Command(mitmwebBin, args...)
 		useWeb = true
-	} else {
+	} else if mitmdumpBin := findMitmBinary("mitmdump"); mitmdumpBin != "" {
+		logDiagWarn("mitm", "mitmweb binary not found; falling back to headless mitmdump (Web UI unavailable)")
 		args, buildErr := buildMitmArgs(false, logPath, activeProfile)
 		if buildErr != nil {
 			return fmt.Sprintf("Failed to build mitmdump command: %v", buildErr)
 		}
-		cmd = exec.Command("mitmdump", args...)
+		cmd = exec.Command(mitmdumpBin, args...)
 		useWeb = false
+	} else {
+		return "Failed to start mitmproxy: neither mitmweb nor mitmdump found in PATH"
 	}
 
 	configureMitmCmd(cmd)
@@ -226,6 +325,11 @@ func startMitmLocked() string {
 	mitmCmd = cmd
 	currentLogPath = logPath
 	usingMitmweb = useWeb
+	if useWeb {
+		activeWebConfig = webCfg
+	} else {
+		activeWebConfig = mitmWebConfig{}
+	}
 	mitmListeningLAN = listeningLAN
 	mitmMu.Unlock()
 
@@ -239,6 +343,8 @@ func startMitmLocked() string {
 		if stillOwned {
 			mitmProcess = nil
 			mitmCmd = nil
+			usingMitmweb = false
+			activeWebConfig = mitmWebConfig{}
 			mitmListeningLAN = false
 		}
 		mitmMu.Unlock()
@@ -303,6 +409,8 @@ func stopMitmLocked(allowKillExternal bool) string {
 		mitmMu.Lock()
 		mitmProcess = nil
 		mitmCmd = nil
+		usingMitmweb = false
+		activeWebConfig = mitmWebConfig{}
 		mitmListeningLAN = false
 		mitmMu.Unlock()
 		appMobileTelemetry.clear()
@@ -311,6 +419,8 @@ func stopMitmLocked(allowKillExternal bool) string {
 
 	if allowKillExternal && killExistingMitmproxy() {
 		mitmMu.Lock()
+		usingMitmweb = false
+		activeWebConfig = mitmWebConfig{}
 		mitmListeningLAN = false
 		mitmMu.Unlock()
 		appMobileTelemetry.clear()
@@ -428,15 +538,43 @@ func getMitmproxyCAPEMPath() string {
 	return filepath.Join(getMitmHomeDirectory(), "mitmproxy-ca.pem")
 }
 
+func getActiveWebConfig() (cfg mitmWebConfig, available bool, isExternal bool) {
+	mitmMu.RLock()
+	proc := mitmProcess
+	web := usingMitmweb
+	managedCfg := activeWebConfig
+	mitmMu.RUnlock()
+
+	if proc != nil && isProcessAlive(proc) {
+		if web {
+			return managedCfg, true, false
+		}
+		return mitmWebConfig{}, false, false
+	}
+
+	if extCfg, ok := detectExternalMitmweb(); ok {
+		return extCfg, true, true
+	}
+
+	if profile, ok := getSelectedProfile(); ok {
+		return effectiveWebConfigForProfile(profile), false, false
+	}
+	return mitmWebConfig{Host: proxyHost, Port: webUIPort, Password: getMitmWebPassword()}, false, false
+}
+
+func getWebUIBaseURL() string {
+	cfg, _, _ := getActiveWebConfig()
+	return cfg.baseURL()
+}
+
 func getWebUIURL() string {
-	return fmt.Sprintf("http://%s:%s/?token=%s", proxyHost, webUIPort, getMitmWebPassword())
+	cfg, _, _ := getActiveWebConfig()
+	return cfg.authenticatedURL()
 }
 
 func isWebUIAvailable() bool {
-	mitmMu.RLock()
-	web := usingMitmweb
-	mitmMu.RUnlock()
-	return web && isMitmproxyRunning()
+	_, avail, _ := getActiveWebConfig()
+	return avail
 }
 
 func getLogsDirectory() string {
@@ -659,13 +797,11 @@ func buildMitmArgs(useWebUI bool, logPath string, profile ServiceProfile) ([]str
 	}
 
 	if useWebUI {
-		webHost := profileOptionOrDefault(profile.SetOptions, "web_host", proxyHost)
-		webPort := profileOptionOrDefault(profile.SetOptions, "web_port", webUIPort)
-		webPass := profileOptionOrDefault(profile.SetOptions, "web_password", getMitmWebPassword())
+		webCfg := effectiveWebConfigForProfile(profile)
 		args = append(args,
-			"--set", "web_host="+webHost,
-			"--set", "web_port="+webPort,
-			"--set", "web_password="+webPass,
+			"--set", "web_host="+webCfg.Host,
+			"--set", "web_port="+webCfg.Port,
+			"--set", "web_password="+webCfg.Password,
 			"--no-web-open-browser",
 		)
 	}

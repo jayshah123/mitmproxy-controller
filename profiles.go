@@ -248,15 +248,22 @@ func populateProfileDerivedFields(profile *ServiceProfile) {
 	profile.ProxyCompat = isListenHostCompatible(profile.SetOptions) &&
 		isOptionCompatible(profile.SetOptions, "listen_port", proxyPort) &&
 		isModeProxyCompatible(profile.Mode)
-	profile.WebUICompat = isOptionCompatible(profile.SetOptions, "web_host", proxyHost) &&
-		isOptionCompatible(profile.SetOptions, "web_port", webUIPort) &&
-		isOptionCompatible(profile.SetOptions, "web_password", getMitmWebPassword())
+	profile.WebUICompat = isWebPortOptionValid(profile.SetOptions)
 
 	if !profile.ProxyCompat {
 		profile.Warnings = append(profile.Warnings, "proxy actions disabled (listen_host/listen_port/mode override)")
 	}
 	if !profile.WebUICompat {
-		profile.Warnings = append(profile.Warnings, "web UI action disabled (web host/port/password override)")
+		profile.Warnings = append(profile.Warnings, "web UI action disabled (invalid web_port override)")
+	}
+	for k, v := range profile.SetOptions {
+		if strings.EqualFold(strings.TrimSpace(k), "web_host") {
+			h := strings.ToLower(strings.TrimSpace(strings.Trim(v, "[]")))
+			if h != "" && h != "127.0.0.1" && h != "localhost" && h != "::1" {
+				profile.Warnings = append(profile.Warnings, "web_host override exposes mitmweb beyond localhost")
+			}
+			break
+		}
 	}
 	if v, ok := profile.SetOptions["block_global"]; ok && strings.EqualFold(strings.TrimSpace(v), "false") {
 		profile.Warnings = append(profile.Warnings, "block_global=false allows non-private IPs when LAN mode is enabled")
@@ -608,6 +615,20 @@ func isListenHostCompatible(options map[string]string) bool {
 		if strings.EqualFold(strings.TrimSpace(k), "listen_host") {
 			trimmed := strings.TrimSpace(v)
 			return trimmed == "" || trimmed == proxyHost || trimmed == proxyLANHost || trimmed == "::"
+		}
+	}
+	return true
+}
+
+func isWebPortOptionValid(options map[string]string) bool {
+	for k, v := range options {
+		if strings.EqualFold(strings.TrimSpace(k), "web_port") {
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				return true
+			}
+			port, err := strconv.Atoi(trimmed)
+			return err == nil && port >= 1 && port <= 65535
 		}
 	}
 	return true

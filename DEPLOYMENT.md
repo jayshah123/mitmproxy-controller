@@ -108,11 +108,15 @@ The workflow will:
 - Confirm both artifacts are attached
 - Edit release notes if needed
 
-### 4. Verify package publishing
+### 4. Verify / trigger package publishing
 
-- Check **Actions → publish-packages** run for the same release tag
-- Confirm Homebrew tap formula PR/commit was created
-- Confirm Winget PR was submitted to `microsoft/winget-pkgs` (post-bootstrap releases)
+- Because GitHub Releases created by `ci.yml` using the default `GITHUB_TOKEN` do not automatically trigger `on: release` workflows, dispatch `publish-packages.yml` after the release artifacts are uploaded:
+  ```bash
+  gh workflow run publish-packages.yml -f release_tag=<tag>
+  ```
+- Stable tags (`vX.Y.Z`) update `Formula/mitmproxy-controller.rb` (and Winget if bootstrapped); RC tags (`vX.Y.Z-rc.N`) update `Formula/mitmproxy-controller-rc.rb`.
+- Check **Actions → publish-packages** for the same release tag and confirm the Homebrew tap commit succeeded.
+- Confirm Winget PR was submitted to `microsoft/winget-pkgs` (post-bootstrap stable releases only).
 
 ---
 
@@ -127,7 +131,7 @@ Configure these in `Repository Settings → Secrets and variables → Actions`:
 | `WINGET_TOKEN` | Winget publishing | Classic PAT with `public_repo` used by winget releaser to submit PRs (authorize SSO/SAML if required) |
 
 If a secret is missing, that package job is skipped.
-If the tag contains a suffix like `-beta` or `-rc`, package jobs are skipped.
+For pre-release tags containing `-rc`, `publish-packages.yml` runs only `homebrew-rc` (updating `Formula/mitmproxy-controller-rc.rb`) and skips stable `homebrew` and `winget` jobs. Other hyphenated suffixes (e.g., `-beta`) skip all package jobs.
 Winget updates are also skipped until the initial package bootstrap exists in `microsoft/winget-pkgs`.
 See `WINGET_SETUP.md` for the one-time first submission process.
 For command-by-command execution from Windows, see `WINGET_FIRST_PUBLISH.md`.

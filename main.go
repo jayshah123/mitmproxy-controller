@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -24,8 +22,6 @@ var (
 	mOpenScripts  *systray.MenuItem
 	mViewFlows     *systray.MenuItem
 	mClearFlows    *systray.MenuItem
-	mExportHar     *systray.MenuItem
-	mPastCaptures  *systray.MenuItem
 	mRevealLogs    *systray.MenuItem
 	mOpenDiagLog   *systray.MenuItem
 	mRevealDiagLog *systray.MenuItem
@@ -122,22 +118,20 @@ var (
 	transientStatusUntil time.Time
 )
 
-type harExportOutcome struct {
-	res      harExportResult
-	err      error
-	fromLive bool
+type cachedMenuState struct {
+	initialized bool
+	title       string
+	tooltip     string
+	enabled     bool
 }
 
 var (
-	pastCaptureSlots [maxLogFiles]*systray.MenuItem
-	pastCapturePaths [maxLogFiles]string
-	mNoPastCaptures  *systray.MenuItem
-	mOpenExportsDir  *systray.MenuItem
-	pastCaptureSlotC = make(chan int, 32)
-	clearFlowsDoneC  = make(chan error, 4)
-	harExportDoneC   = make(chan harExportOutcome, 4)
-	harExporting     bool
-	clearingFlows    bool
+	topMenuActionC      = make(chan string, 32)
+	webUIOpenErrC       = make(chan error, 4)
+	clearFlowsDoneC     = make(chan error, 4)
+	clearingFlows       bool
+	viewFlowsMenuCache  cachedMenuState
+	clearFlowsMenuCache cachedMenuState
 )
 
 // Track cert state for click handler
@@ -184,10 +178,7 @@ func onReady() {
 	systray.AddSeparator()
 
 	mViewFlows = systray.AddMenuItem("View Flows (Web UI)", "Open mitmweb interface in browser")
-	mClearFlows = systray.AddMenuItem("Clear Flows", "Clear live flows in mitmweb (like DevTools Clear; raw .mitm log is preserved)")
-	mExportHar = systray.AddMenuItem("Export Flows as HAR", "Export current live flows to ~/Downloads as .har (respects Clear Flows)")
-	mPastCaptures = systray.AddMenuItem("Export Past Capture as HAR", "Convert a saved .mitm session in logs/ to ~/Downloads as .har")
-	initPastCapturesSubmenu()
+	mClearFlows = systray.AddMenuItem("Clear Flows", "Clear live flows in mitmweb Web UI (raw .mitm log is preserved)")
 	mRevealLogs = systray.AddMenuItem("Reveal Flow Logs Folder", "Open folder containing captured .mitm flow logs")
 	mOpenDiagLog = systray.AddMenuItem("Open Diagnostics Log", "Open diagnostics.log with app warnings, errors, and action history")
 	mRevealDiagLog = systray.AddMenuItem("Reveal Diagnostics Log", "Highlight diagnostics.log in Finder / File Explorer")
@@ -226,6 +217,24 @@ func onReady() {
 
 	mQuit := systray.AddMenuItem("Quit", "Quit the app")
 
+	wireTopLevelAction("start_mitm", mStartMitm)
+	wireTopLevelAction("stop_mitm", mStopMitm)
+	wireTopLevelAction("enable_proxy", mEnableProxy)
+	wireTopLevelAction("disable_proxy", mDisableProxy)
+	wireTopLevelAction("edit_profile", mEditProfile)
+	wireTopLevelAction("open_scripts", mOpenScripts)
+	wireTopLevelAction("view_flows", mViewFlows)
+	wireTopLevelAction("clear_flows", mClearFlows)
+	wireTopLevelAction("reveal_logs", mRevealLogs)
+	wireTopLevelAction("open_diag_log", mOpenDiagLog)
+	wireTopLevelAction("reveal_diag_log", mRevealDiagLog)
+	wireTopLevelAction("open_mitm_home", mOpenMitmHome)
+	wireTopLevelAction("edit_config", mEditConfig)
+	wireTopLevelAction("install_cert", mInstallCert)
+	wireTopLevelAction("remove_cert", mRemoveCert)
+	wireTopLevelAction("refresh", mRefresh)
+	wireTopLevelAction("quit", mQuit)
+
 	// Update status initially
 	updateStatus()
 
@@ -240,46 +249,221 @@ func onReady() {
 			case <-ticker.C:
 				updateStatus()
 
-			case <-mStartMitm.ClickedCh:
-				disableAllActions()
-				msg := startMitmproxy()
-				logDiagActionMessage("mitm", msg)
-				mStatus.SetTitle(msg)
-				updateStatus()
+			case action := <-topMenuActionC:
+				switch action {
+				case "start_mitm":
+					disableAllActions()
+					msg := startMitmproxy()
+					logDiagActionMessage("mitm", msg)
+					mStatus.SetTitle(msg)
+					updateStatus()
 
-			case <-mStopMitm.ClickedCh:
-				disableAllActions()
-				msg := stopMitmproxy()
-				logDiagActionMessage("mitm", msg)
-				if hasManagedAndroidUSBProxies() {
-					mStatus.SetTitle(msg + " — disabling Android USB proxy…")
-					go func() {
-						if cleaned := cleanupConnectedAndroidUSBProxies("mitmproxy_stopped"); cleaned > 0 {
-							physicalResultC <- physicalActionOutcome{
-								Kind:      "android_usb_cleanup",
-								Message:   fmt.Sprintf("Auto-disabled Android USB proxy (%d device(s))", cleaned),
-								Component: "android-physical",
+				case "stop_mitm":
+					disableAllActions()
+					msg := stopMitmproxy()
+					logDiagActionMessage("mitm", msg)
+					if hasManagedAndroidUSBProxies() {
+						mStatus.SetTitle(msg + " — disabling Android USB proxy…")
+						go func() {
+							if cleaned := cleanupConnectedAndroidUSBProxies("mitmproxy_stopped"); cleaned > 0 {
+								physicalResultC <- physicalActionOutcome{
+									Kind:      "android_usb_cleanup",
+									Message:   fmt.Sprintf("Auto-disabled Android USB proxy (%d device(s))", cleaned),
+									Component: "android-physical",
+								}
+							}
+						}()
+					} else {
+						mStatus.SetTitle(msg)
+					}
+					updateStatus()
+
+				case "enable_proxy":
+					disableAllActions()
+					msg := enableProxy()
+					logDiagActionMessage("proxy", msg)
+					mStatus.SetTitle(msg)
+					updateStatus()
+
+				case "disable_proxy":
+					disableAllActions()
+					msg := disableProxy()
+					logDiagActionMessage("proxy", msg)
+					mStatus.SetTitle(msg)
+					updateStatus()
+
+				case "edit_profile":
+					profilePath := selectedProfilePath()
+					if profilePath == "" {
+						logDiagWarn("profiles", "edit profile requested but no active profile file found")
+						mStatus.SetTitle("No active profile file found")
+						continue
+					}
+					if err := openFile(profilePath); err != nil {
+						logDiagError("profiles", "failed to open profile %q: %v", profilePath, err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to open profile: %v", err))
+						continue
+					}
+					mStatus.SetTitle("Opened active profile")
+
+				case "open_scripts":
+					scriptsDir, err := ensureSelectedProfileScriptsFolder()
+					if err != nil {
+						logDiagError("profiles", "failed to prepare scripts folder: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to prepare scripts folder: %v", err))
+						continue
+					}
+					if err := revealInFileManager(scriptsDir); err != nil {
+						logDiagError("profiles", "failed to open scripts folder %q: %v", scriptsDir, err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to open scripts folder: %v", err))
+						continue
+					}
+					mStatus.SetTitle("Opened scripts folder")
+
+				case "view_flows":
+					_, webCompatible := selectedProfileCompatibility()
+					cfg, webAvail, _ := getActiveWebConfig()
+					if !webCompatible {
+						logDiagWarn("webui", "Web UI open requested but active profile has an invalid web_port override")
+						setTransientStatus("Web UI unavailable — invalid web_port in active profile")
+						updateStatus()
+						continue
+					}
+					if !webAvail {
+						logDiagWarn("webui", "Web UI open requested but mitmweb is not running")
+						setTransientStatus("Web UI unavailable — start mitmproxy first")
+						updateStatus()
+						continue
+					}
+					targetURL := cfg.authenticatedURL()
+					safeBaseURL := cfg.baseURL()
+					logDiagInfo("webui", "opening mitmweb Web UI at %s", safeBaseURL)
+					go func(u, base string) {
+						if err := openURL(u); err != nil {
+							logDiagError("webui", "failed to open Web UI (%s): %v", base, err)
+							select {
+							case webUIOpenErrC <- err:
+							default:
 							}
 						}
+					}(targetURL, safeBaseURL)
+					setTransientStatus("Opened Web Flows UI (" + safeBaseURL + ")")
+					updateStatus()
+
+				case "clear_flows":
+					if clearingFlows {
+						continue
+					}
+					clearingFlows = true
+					applyMenuState(mClearFlows, &clearFlowsMenuCache, "Clearing Flows…", "Clearing live flows in mitmweb", false)
+					setTransientStatus("Clearing live flows…")
+					updateStatus()
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), mitmwebHTTPTimeout)
+						defer cancel()
+						clearFlowsDoneC <- clearLiveFlowsWithClient(ctx, defaultMitmwebClient())
 					}()
-				} else {
+
+				case "reveal_logs":
+					if err := ensureLogsDir(); err != nil {
+						logDiagError("app", "failed to prepare flow logs folder: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to prepare logs folder: %v", err))
+						continue
+					}
+					if err := revealInFileManager(getLogsDirectory()); err != nil {
+						logDiagError("app", "failed to reveal logs folder: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to open logs folder: %v", err))
+					}
+
+				case "open_diag_log":
+					diagPath, err := ensureDiagnosticsLogExists()
+					if err != nil {
+						logDiagError("app", "failed to prepare diagnostics log: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to prepare diagnostics log: %v", err))
+						continue
+					}
+					if err := openFile(diagPath); err != nil {
+						logDiagError("app", "failed to open diagnostics log %q: %v", diagPath, err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to open diagnostics log: %v", err))
+						continue
+					}
+					mStatus.SetTitle("Opened diagnostics.log")
+
+				case "reveal_diag_log":
+					diagPath, err := ensureDiagnosticsLogExists()
+					if err != nil {
+						logDiagError("app", "failed to prepare diagnostics log: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to prepare diagnostics log: %v", err))
+						continue
+					}
+					if err := revealFileInFileManager(diagPath); err != nil {
+						logDiagError("app", "failed to reveal diagnostics log %q: %v", diagPath, err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to reveal diagnostics log: %v", err))
+						continue
+					}
+					mStatus.SetTitle("Revealed diagnostics.log")
+
+				case "open_mitm_home":
+					mitmHomeDir, err := ensureMitmHomeDirectoryExists()
+					if err != nil {
+						logDiagError("app", "failed to prepare mitmproxy home: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to prepare mitmproxy home: %v", err))
+						continue
+					}
+					if err := revealInFileManager(mitmHomeDir); err != nil {
+						logDiagError("app", "failed to open mitmproxy home %q: %v", mitmHomeDir, err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to open mitmproxy home: %v", err))
+						continue
+					}
+					mStatus.SetTitle("Opened ~/.mitmproxy")
+
+				case "edit_config":
+					configPath, err := ensureMitmConfigExists()
+					if err != nil {
+						logDiagError("app", "failed to prepare config.yaml: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to prepare config: %v", err))
+						continue
+					}
+					if err := openFile(configPath); err != nil {
+						logDiagError("app", "failed to open config.yaml %q: %v", configPath, err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to open config: %v", err))
+						continue
+					}
+					mStatus.SetTitle("Opened config.yaml")
+
+				case "install_cert":
+					var msg string
+					if certInstalled && !certTrusted {
+						msg = trustCACertificate()
+					} else {
+						msg = installCACertificate()
+					}
+					logDiagActionMessage("cert", msg)
 					mStatus.SetTitle(msg)
+					updateStatus()
+
+				case "remove_cert":
+					msg := removeCACertificate()
+					logDiagActionMessage("cert", msg)
+					mStatus.SetTitle(msg)
+					updateStatus()
+
+				case "refresh":
+					if err := loadProfilesFromDisk(); err != nil {
+						logDiagError("profiles", "failed to refresh profiles: %v", err)
+						mStatus.SetTitle(fmt.Sprintf("Failed to refresh profiles: %v", err))
+					} else {
+						syncProfileSubmenu()
+					}
+					triggerIOSDeviceRefresh()
+					triggerAndroidPhysicalRefresh()
+					updateStatus()
+
+				case "quit":
+					logDiagInfo("app", "mitmproxy-controller exiting")
+					systray.Quit()
+					return
 				}
-				updateStatus()
-
-			case <-mEnableProxy.ClickedCh:
-				disableAllActions()
-				msg := enableProxy()
-				logDiagActionMessage("proxy", msg)
-				mStatus.SetTitle(msg)
-				updateStatus()
-
-			case <-mDisableProxy.ClickedCh:
-				disableAllActions()
-				msg := disableProxy()
-				logDiagActionMessage("proxy", msg)
-				mStatus.SetTitle(msg)
-				updateStatus()
 
 			case profileID := <-profileSelectionC:
 				msg := applyProfileSelection(profileID)
@@ -287,226 +471,17 @@ func onReady() {
 				mStatus.SetTitle(msg)
 				updateStatus()
 
-			case <-mEditProfile.ClickedCh:
-				profilePath := selectedProfilePath()
-				if profilePath == "" {
-					logDiagWarn("profiles", "edit profile requested but no active profile file found")
-					mStatus.SetTitle("No active profile file found")
-					continue
-				}
-				if err := openFile(profilePath); err != nil {
-					logDiagError("profiles", "failed to open profile %q: %v", profilePath, err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to open profile: %v", err))
-					continue
-				}
-				mStatus.SetTitle("Opened active profile")
-
-			case <-mOpenScripts.ClickedCh:
-				scriptsDir, err := ensureSelectedProfileScriptsFolder()
-				if err != nil {
-					logDiagError("profiles", "failed to prepare scripts folder: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to prepare scripts folder: %v", err))
-					continue
-				}
-				if err := revealInFileManager(scriptsDir); err != nil {
-					logDiagError("profiles", "failed to open scripts folder %q: %v", scriptsDir, err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to open scripts folder: %v", err))
-					continue
-				}
-				mStatus.SetTitle("Opened scripts folder")
-
-			case <-mViewFlows.ClickedCh:
-				if isWebUIAvailable() {
-					if err := openURL(getWebUIURL()); err != nil {
-						logDiagError("app", "failed to open Web UI URL: %v", err)
-					}
-				}
-
-			case <-mClearFlows.ClickedCh:
-				if clearingFlows || harExporting {
-					continue
-				}
-				clearingFlows = true
-				mClearFlows.Disable()
-				mExportHar.Disable()
-				setTransientStatus("Clearing live flows…")
+			case err := <-webUIOpenErrC:
+				setTransientStatus(fmt.Sprintf("Failed to open Web UI: %v", err))
 				updateStatus()
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), mitmwebHTTPTimeout)
-					defer cancel()
-					clearFlowsDoneC <- clearLiveFlowsWithClient(ctx, defaultMitmwebClient())
-				}()
 
 			case err := <-clearFlowsDoneC:
 				clearingFlows = false
 				if err != nil {
 					setTransientStatus("Failed to clear flows — see diagnostics.log")
 				} else {
-					setTransientStatus("Cleared live flows (raw .mitm log preserved)")
+					setTransientStatus("Cleared live flows in Web UI")
 				}
-				updateStatus()
-
-			case <-mExportHar.ClickedCh:
-				if harExporting || clearingFlows {
-					continue
-				}
-				_, webCompatible := selectedProfileCompatibility()
-				liveWebUI := isWebUIAvailable() && webCompatible
-				activeLog := getCurrentLogPath()
-				logsDirectory := getLogsDirectory()
-				exportsDir := getHarExportsDirectory()
-
-				harExporting = true
-				setTransientStatus("Exporting flows to HAR…")
-				updateStatus()
-
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), harConvertTimeout)
-					defer cancel()
-					res, err := exportCurrentFlowsWithClient(ctx, defaultMitmwebClient(), liveWebUI, activeLog, logsDirectory, exportsDir)
-					harExportDoneC <- harExportOutcome{res: res, err: err, fromLive: liveWebUI}
-				}()
-
-			case slotIdx := <-pastCaptureSlotC:
-				if slotIdx == -1 {
-					exportsDir := getHarExportsDirectory()
-					if err := revealInFileManager(exportsDir); err != nil {
-						logDiagError("har", "failed to open exports folder %q: %v", exportsDir, err)
-						setTransientStatus(fmt.Sprintf("Failed to open exports folder: %v", err))
-					} else {
-						logDiagInfo("har", "opened exports folder %q", exportsDir)
-						setTransientStatus("Opened Downloads folder")
-					}
-					updateStatus()
-					continue
-				}
-				if harExporting || clearingFlows || slotIdx < 0 || slotIdx >= len(pastCapturePaths) {
-					continue
-				}
-				sourcePath := pastCapturePaths[slotIdx]
-				if sourcePath == "" {
-					continue
-				}
-				exportsDir := getHarExportsDirectory()
-				harExporting = true
-				setTransientStatus("Exporting past capture to HAR…")
-				updateStatus()
-
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), harConvertTimeout)
-					defer cancel()
-					res, err := exportPastCaptureToHar(ctx, sourcePath, exportsDir)
-					harExportDoneC <- harExportOutcome{res: res, err: err, fromLive: false}
-				}()
-
-			case outcome := <-harExportDoneC:
-				harExporting = false
-				switch {
-				case errors.Is(outcome.err, errNoFlowsToExport):
-					if outcome.fromLive {
-						setTransientStatus("No flows in current view to export")
-					} else {
-						setTransientStatus("No captured flows to export")
-					}
-				case errors.Is(outcome.err, errMitmdumpMissing):
-					setTransientStatus("HAR export failed: mitmdump not found in PATH")
-				case outcome.err != nil:
-					setTransientStatus("HAR export failed — see diagnostics.log")
-				default:
-					if revealErr := revealFileInFileManager(outcome.res.OutputPath); revealErr != nil {
-						logDiagError("har", "exported HAR %q but failed to reveal in file manager: %v", outcome.res.OutputPath, revealErr)
-					}
-					filename := filepath.Base(outcome.res.OutputPath)
-					if outcome.res.Source == "live-fallback" {
-						setTransientStatus("Exported HAR (from saved log): " + filename)
-					} else {
-						setTransientStatus("Exported HAR: " + filename)
-					}
-				}
-				updateStatus()
-
-			case <-mRevealLogs.ClickedCh:
-				if err := ensureLogsDir(); err != nil {
-					logDiagError("app", "failed to prepare flow logs folder: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to prepare logs folder: %v", err))
-					continue
-				}
-				if err := revealInFileManager(getLogsDirectory()); err != nil {
-					logDiagError("app", "failed to reveal logs folder: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to open logs folder: %v", err))
-				}
-
-			case <-mOpenDiagLog.ClickedCh:
-				diagPath, err := ensureDiagnosticsLogExists()
-				if err != nil {
-					logDiagError("app", "failed to prepare diagnostics log: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to prepare diagnostics log: %v", err))
-					continue
-				}
-				if err := openFile(diagPath); err != nil {
-					logDiagError("app", "failed to open diagnostics log %q: %v", diagPath, err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to open diagnostics log: %v", err))
-					continue
-				}
-				mStatus.SetTitle("Opened diagnostics.log")
-
-			case <-mRevealDiagLog.ClickedCh:
-				diagPath, err := ensureDiagnosticsLogExists()
-				if err != nil {
-					logDiagError("app", "failed to prepare diagnostics log: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to prepare diagnostics log: %v", err))
-					continue
-				}
-				if err := revealFileInFileManager(diagPath); err != nil {
-					logDiagError("app", "failed to reveal diagnostics log %q: %v", diagPath, err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to reveal diagnostics log: %v", err))
-					continue
-				}
-				mStatus.SetTitle("Revealed diagnostics.log")
-
-			case <-mOpenMitmHome.ClickedCh:
-				mitmHomeDir, err := ensureMitmHomeDirectoryExists()
-				if err != nil {
-					logDiagError("app", "failed to prepare mitmproxy home: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to prepare mitmproxy home: %v", err))
-					continue
-				}
-				if err := revealInFileManager(mitmHomeDir); err != nil {
-					logDiagError("app", "failed to open mitmproxy home %q: %v", mitmHomeDir, err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to open mitmproxy home: %v", err))
-					continue
-				}
-				mStatus.SetTitle("Opened ~/.mitmproxy")
-
-			case <-mEditConfig.ClickedCh:
-				configPath, err := ensureMitmConfigExists()
-				if err != nil {
-					logDiagError("app", "failed to prepare config.yaml: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to prepare config: %v", err))
-					continue
-				}
-				if err := openFile(configPath); err != nil {
-					logDiagError("app", "failed to open config.yaml %q: %v", configPath, err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to open config: %v", err))
-					continue
-				}
-				mStatus.SetTitle("Opened config.yaml")
-
-			case <-mInstallCert.ClickedCh:
-				var msg string
-				if certInstalled && !certTrusted {
-					msg = trustCACertificate()
-				} else {
-					msg = installCACertificate()
-				}
-				logDiagActionMessage("cert", msg)
-				mStatus.SetTitle(msg)
-				updateStatus()
-
-			case <-mRemoveCert.ClickedCh:
-				msg := removeCACertificate()
-				logDiagActionMessage("cert", msg)
-				mStatus.SetTitle(msg)
 				updateStatus()
 
 			case simulatorUDID := <-simulatorSelectionC:
@@ -560,22 +535,6 @@ func onReady() {
 			case out := <-physicalResultC:
 				applyPhysicalActionOutcome(out)
 				updateStatus()
-
-			case <-mRefresh.ClickedCh:
-				if err := loadProfilesFromDisk(); err != nil {
-					logDiagError("profiles", "failed to refresh profiles: %v", err)
-					mStatus.SetTitle(fmt.Sprintf("Failed to refresh profiles: %v", err))
-				} else {
-					syncProfileSubmenu()
-				}
-				triggerIOSDeviceRefresh()
-				triggerAndroidPhysicalRefresh()
-				updateStatus()
-
-			case <-mQuit.ClickedCh:
-				logDiagInfo("app", "mitmproxy-controller exiting")
-				systray.Quit()
-				return
 			}
 		}
 	}()
@@ -994,6 +953,40 @@ func onExit() {
 	cleanupConnectedAndroidUSBProxies("app_exit")
 }
 
+func wireTopLevelAction(kind string, item *systray.MenuItem) {
+	go func() {
+		for range item.ClickedCh {
+			select {
+			case topMenuActionC <- kind:
+			default:
+			}
+		}
+	}()
+}
+
+func applyMenuState(item *systray.MenuItem, cache *cachedMenuState, title, tooltip string, enabled bool) {
+	if item == nil {
+		return
+	}
+	if !cache.initialized || cache.title != title {
+		item.SetTitle(title)
+		cache.title = title
+	}
+	if !cache.initialized || cache.tooltip != tooltip {
+		item.SetTooltip(tooltip)
+		cache.tooltip = tooltip
+	}
+	if !cache.initialized || cache.enabled != enabled {
+		if enabled {
+			item.Enable()
+		} else {
+			item.Disable()
+		}
+		cache.enabled = enabled
+	}
+	cache.initialized = true
+}
+
 func disableAllActions() {
 	mStartMitm.Disable()
 	mStopMitm.Disable()
@@ -1001,12 +994,7 @@ func disableAllActions() {
 	mDisableProxy.Disable()
 	if mClearFlows != nil {
 		mClearFlows.Disable()
-	}
-	if mExportHar != nil {
-		mExportHar.Disable()
-	}
-	if mPastCaptures != nil {
-		mPastCaptures.Disable()
+		clearFlowsMenuCache.initialized = false
 	}
 	if mSimulators != nil {
 		mSimulators.Disable()
@@ -1088,14 +1076,7 @@ func updateStatus() {
 		mDisableProxy.Disable()
 	}
 
-	// View Flows only available when mitmweb is running
-	if isWebUIAvailable() && webCompatible {
-		mViewFlows.Enable()
-	} else {
-		mViewFlows.Disable()
-	}
-
-	syncHarMenuItems(mitmRunning, webCompatible)
+	syncWebUIMenuItems(mitmRunning, webCompatible)
 
 	// Update cert menu items based on installation and trust status
 	certInstalled = isCertInstalled()
@@ -1140,158 +1121,95 @@ func disableProxy() string {
 	return "Proxy disabled"
 }
 
-func initPastCapturesSubmenu() {
-	if mPastCaptures == nil {
-		return
-	}
-	mNoPastCaptures = mPastCaptures.AddSubMenuItem("No captured sessions yet", "Start mitmproxy to capture HTTP/HTTPS flows")
-	mNoPastCaptures.Disable()
-
-	for i := 0; i < maxLogFiles; i++ {
-		slot := mPastCaptures.AddSubMenuItem("", "Convert this .mitm session to HAR")
-		slot.Hide()
-		pastCaptureSlots[i] = slot
-		wirePastCaptureSlot(i, slot)
-	}
-
-	mOpenExportsDir = mPastCaptures.AddSubMenuItem("Open Downloads Folder", "Open the default HAR export folder in Finder / File Explorer")
-	wirePastCaptureSlot(-1, mOpenExportsDir)
-}
-
-func wirePastCaptureSlot(slotIdx int, menuItem *systray.MenuItem) {
-	go func() {
-		for range menuItem.ClickedCh {
-			select {
-			case pastCaptureSlotC <- slotIdx:
-			default:
-			}
-		}
-	}()
-}
-
-func syncHarMenuItems(mitmRunning, webCompatible bool) {
-	if mClearFlows == nil || mExportHar == nil || mPastCaptures == nil {
+func syncWebUIMenuItems(mitmRunning, webCompatible bool) {
+	if mViewFlows == nil || mClearFlows == nil {
 		return
 	}
 
-	liveWebUI := isWebUIAvailable() && webCompatible
-	mitmdumpFound := findMitmdumpBinary() != ""
-	if !mitmdumpFound {
-		logDiagOnce("har-mitmdump-missing", "WARN", "har", "mitmdump not found in PATH; HAR export actions disabled")
-	} else {
-		clearDiagOnce("har-mitmdump-missing")
+	var (
+		cfg        mitmWebConfig
+		webAvail   bool
+		isExternal bool
+	)
+	if mitmRunning {
+		cfg, webAvail, isExternal = getActiveWebConfig()
 	}
 
-	sessions := listCaptureSessions(getLogsDirectory(), getCurrentLogPath(), mitmRunning, maxLogFiles)
-	latestNonEmpty, hasNonEmpty := latestNonEmptyCaptureSession(sessions)
+	switch {
+	case !mitmRunning:
+		applyMenuState(
+			mViewFlows,
+			&viewFlowsMenuCache,
+			"View Flows (Web UI)",
+			"Start mitmproxy first to open mitmweb Web UI",
+			false,
+		)
+	case !webCompatible:
+		applyMenuState(
+			mViewFlows,
+			&viewFlowsMenuCache,
+			"View Flows (Web UI — invalid web_port)",
+			"Active profile has an invalid web_port override; fix the profile YAML",
+			false,
+		)
+	case webAvail && !isExternal:
+		applyMenuState(
+			mViewFlows,
+			&viewFlowsMenuCache,
+			"View Flows (Web UI)",
+			fmt.Sprintf("Open mitmweb Web UI (%s) in default browser", cfg.baseURL()),
+			true,
+		)
+	case webAvail && isExternal:
+		applyMenuState(
+			mViewFlows,
+			&viewFlowsMenuCache,
+			"View Flows (Web UI)",
+			fmt.Sprintf("Open running external mitmweb Web UI (%s) in default browser", cfg.baseURL()),
+			true,
+		)
+	case !webAvail && hasManagedMitmProcess():
+		applyMenuState(
+			mViewFlows,
+			&viewFlowsMenuCache,
+			"View Flows (Web UI — mitmweb not found)",
+			"Running headless mitmdump because mitmweb was not found; install mitmproxy with mitmweb for Web UI",
+			false,
+		)
+	default:
+		applyMenuState(
+			mViewFlows,
+			&viewFlowsMenuCache,
+			"View Flows (Web UI — mitmweb not running)",
+			"External mitmproxy/mitmdump is running without Web UI; Stop & Start mitmproxy to launch mitmweb",
+			false,
+		)
+	}
 
-	// 1. Clear Flows
 	switch {
 	case clearingFlows:
-		mClearFlows.SetTitle("Clearing Flows…")
-		mClearFlows.SetTooltip("Clearing live flows in mitmweb")
-		mClearFlows.Disable()
-	case harExporting:
-		mClearFlows.SetTitle("Clear Flows")
-		mClearFlows.SetTooltip("Wait for HAR export to finish")
-		mClearFlows.Disable()
-	case liveWebUI:
-		mClearFlows.SetTitle("Clear Flows")
-		mClearFlows.SetTooltip("Clear live flows in mitmweb (like DevTools Clear; raw .mitm log is preserved)")
-		mClearFlows.Enable()
+		applyMenuState(
+			mClearFlows,
+			&clearFlowsMenuCache,
+			"Clearing Flows…",
+			"Clearing live flows in mitmweb",
+			false,
+		)
+	case mitmRunning && webCompatible && webAvail:
+		applyMenuState(
+			mClearFlows,
+			&clearFlowsMenuCache,
+			"Clear Flows",
+			"Clear live flows in mitmweb Web UI (raw .mitm log is preserved)",
+			true,
+		)
 	default:
-		mClearFlows.SetTitle("Clear Flows")
-		if mitmRunning && !webCompatible {
-			mClearFlows.SetTooltip("Disabled: active profile overrides default mitmweb host/port/password")
-		} else {
-			mClearFlows.SetTooltip("Requires running mitmweb")
-		}
-		mClearFlows.Disable()
-	}
-
-	// 2. Primary Export HAR action
-	switch {
-	case harExporting:
-		mExportHar.SetTitle("Exporting HAR…")
-		mExportHar.SetTooltip("Converting captured flows to HAR in ~/Downloads")
-		mExportHar.Disable()
-	case clearingFlows:
-		mExportHar.SetTitle("Export Flows as HAR")
-		mExportHar.SetTooltip("Wait for Clear Flows to finish")
-		mExportHar.Disable()
-	case !mitmdumpFound:
-		mExportHar.SetTitle("Export Flows as HAR — mitmdump not found")
-		mExportHar.SetTooltip("Install mitmproxy (mitmdump) on PATH to export HAR files")
-		mExportHar.Disable()
-	case liveWebUI:
-		mExportHar.SetTitle("Export Flows as HAR")
-		mExportHar.SetTooltip("Export current live mitmweb flows to ~/Downloads as .har (respects Clear Flows)")
-		mExportHar.Enable()
-	case hasNonEmpty:
-		mExportHar.SetTitle(fmt.Sprintf("Export Latest Capture as HAR (%s)", formatByteSize(latestNonEmpty.SizeBytes)))
-		mExportHar.SetTooltip(fmt.Sprintf("Convert %s to ~/Downloads as .har", latestNonEmpty.Filename))
-		mExportHar.Enable()
-	default:
-		mExportHar.SetTitle("Export Flows as HAR — No captures yet")
-		mExportHar.SetTooltip("Start mitmproxy and capture traffic first")
-		mExportHar.Disable()
-	}
-
-	// 3. Past Captures submenu
-	if harExporting || clearingFlows {
-		mPastCaptures.Disable()
-	} else {
-		mPastCaptures.Enable()
-	}
-
-	now := time.Now()
-	if len(sessions) == 0 {
-		if mNoPastCaptures != nil {
-			mNoPastCaptures.Show()
-			mNoPastCaptures.Disable()
-		}
-	} else if mNoPastCaptures != nil {
-		mNoPastCaptures.Hide()
-	}
-
-	for i := 0; i < maxLogFiles; i++ {
-		slot := pastCaptureSlots[i]
-		if slot == nil {
-			continue
-		}
-		if i >= len(sessions) {
-			pastCapturePaths[i] = ""
-			slot.Hide()
-			continue
-		}
-		s := sessions[i]
-		pastCapturePaths[i] = s.Path
-		slot.SetTitle(formatCaptureSessionLabel(s, now))
-		slot.Show()
-		if s.SizeBytes == 0 {
-			slot.SetTooltip(fmt.Sprintf("%s has no captured flows yet", s.Filename))
-			slot.Disable()
-		} else if !mitmdumpFound {
-			slot.SetTooltip("mitmdump not found in PATH")
-			slot.Disable()
-		} else {
-			if s.IsLive {
-				slot.SetTooltip(fmt.Sprintf("Export full unfiltered live session log (%s) to ~/Downloads as .har", s.Filename))
-			} else {
-				slot.SetTooltip(fmt.Sprintf("Convert %s to ~/Downloads as .har", s.Filename))
-			}
-			slot.Enable()
-		}
-	}
-
-	if mOpenExportsDir != nil {
-		exportsDir := getHarExportsDirectory()
-		if filepath.Base(exportsDir) == "Downloads" {
-			mOpenExportsDir.SetTitle("Open Downloads Folder")
-		} else {
-			mOpenExportsDir.SetTitle("Open HAR Exports Folder")
-		}
-		mOpenExportsDir.SetTooltip(fmt.Sprintf("Open %s in Finder / File Explorer", exportsDir))
-		mOpenExportsDir.Enable()
+		applyMenuState(
+			mClearFlows,
+			&clearFlowsMenuCache,
+			"Clear Flows",
+			"Requires running mitmweb",
+			false,
+		)
 	}
 }

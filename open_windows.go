@@ -9,8 +9,16 @@ import (
 	"time"
 )
 
-func openURL(url string) error {
-	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+func openURL(targetURL string) error {
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	hideCmdWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func revealInFileManager(path string) error {

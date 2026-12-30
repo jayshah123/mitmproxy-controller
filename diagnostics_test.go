@@ -7,6 +7,23 @@ import (
 	"testing"
 )
 
+func withTempDiagLog(t *testing.T) string {
+	t.Helper()
+	origPathFn := appDiagLogger.pathFn
+	logPath := filepath.Join(t.TempDir(), "diagnostics.log")
+	appDiagLogger.mu.Lock()
+	appDiagLogger.pathFn = func() string { return logPath }
+	appDiagLogger.seenOnce = map[string]string{}
+	appDiagLogger.mu.Unlock()
+	t.Cleanup(func() {
+		appDiagLogger.mu.Lock()
+		appDiagLogger.pathFn = origPathFn
+		appDiagLogger.seenOnce = map[string]string{}
+		appDiagLogger.mu.Unlock()
+	})
+	return logPath
+}
+
 func newTestDiagLogger(t *testing.T, maxBytes int64) (*diagLogger, string) {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "diagnostics.log")
